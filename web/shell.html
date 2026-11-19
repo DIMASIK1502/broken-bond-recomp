@@ -153,6 +153,21 @@
       }
     },
   };
+  // A lost GPU device (driver reset, the GPU process restarting) is replaced
+  // by plume_webgpu_device.js; the game is told so it reopens its renderer.
+  // Without this the picture froze, or went black, while the game played on.
+  {
+    let knownDevice = null;
+    setInterval(() => {
+      const device = Module.preinitializedWebGPUDevice;
+      if (!device || !Module._broken_bond_web_device_replaced) return;
+      if (knownDevice && device !== knownDevice) {
+        showLog('web: the GPU device was replaced; the renderer opens again');
+        Module._broken_bond_web_device_replaced();
+      }
+      knownDevice = device;
+    }, 500);
+  }
   let browserError = '';
   if (!crossOriginIsolated) {
     browserError = 'Нужна изоляция страницы. Откройте сборку через tools/web/serve.py на localhost.';

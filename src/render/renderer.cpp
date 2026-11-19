@@ -6022,6 +6022,13 @@ void Renderer::SetGammaRamp(const uint32_t table[256]) {
   for (const uint32_t entry : s.gamma_ramp) s.has_gamma_ramp |= entry != 0;
 }
 
+#if defined(__EMSCRIPTEN__)
+bool Renderer::DeviceLost() const { return state_->device && state_->device->isLost(); }
+#else
+// Native Plume has no lost flag; the native ports reopen nothing.
+bool Renderer::DeviceLost() const { return false; }
+#endif
+
 std::string Renderer::TakeStats() {
   State& s = *state_;
   std::lock_guard<std::mutex> lock(s.mutex);
