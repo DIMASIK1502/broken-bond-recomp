@@ -403,9 +403,18 @@ struct PerformanceHint {
 };
 #endif
 
-#if defined(__ANDROID__)
-// Frames the game activity asked to dump (its volume-down key).
+#if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
+// Frames the game activity asked to dump (its volume-down key; in the
+// browser, broken_bond_web_request_dump).
 std::atomic<uint32_t> g_dump_requests{0};
+#endif
+#if defined(__EMSCRIPTEN__)
+// The browser's last frame dump, read by the page, and draws it hides by
+// shader key prefix (set from the page, to find which pass draws what).
+std::string g_web_dump;
+std::mutex g_web_skip_lock;
+std::string g_web_skip;
+const uint8_t* g_web_base = nullptr;  // guest memory, for broken_bond_web_guest
 #endif
 
 #if defined(__ANDROID__) && defined(__aarch64__)
@@ -4656,6 +4665,15 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     s.Skip("native_skip_shaders");
     return;
   }
+#if defined(__EMSCRIPTEN__)
+  {
+    std::lock_guard<std::mutex> lock(g_web_skip_lock);
+    if (ShaderListed(g_web_skip, vs_key, ps_key)) {
+      s.Skip("web_skip");
+      return;
+    }
+  }
+#endif
   plume::RenderShader* vs = s.Shader(vs_key);
   plume::RenderShader* ps = ps_object ? s.Shader(ps_key) : nullptr;
   if (!vs || (ps_object && !ps)) {
@@ -5580,6 +5598,9 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
   s.AdvanceTextureDraw();
   s.Record(op);
   s.Lap(5);
+#if defined(__EMSCRIPTEN__)
+  g_web_base = base;
+#endif
   if (s.Dumping()) {
     std::string line = fmt::format("draw {} indexed={} prim={} start={} count={} base={} first={} verts={} "
                                    "vs={:016X} ps={:016X} depth={:08X} blend={:08X} mask={:X} vp={} cull={:08X} "
@@ -6171,6 +6192,10 @@ void Renderer::Present(uint32_t frontbuffer, const uint8_t* base) {
         s.debug_readback->unmap();
       }
     }
+#if defined(__EMSCRIPTEN__)
+    g_web_dump = s.dump;
+    g_web_dump += fmt::format("present frontbuffer={:08X} target={}x{}\n", frontbuffer, s.width, s.height);
+#endif
     if (FILE* f = std::fopen(path.c_str(), "w")) {
       std::fputs(s.dump.c_str(), f);
       std::fprintf(f, "present frontbuffer=%08X target=%ux%u\n", frontbuffer, s.width, s.height);
@@ -6223,6 +6248,9 @@ void Renderer::Present(uint32_t frontbuffer, const uint8_t* base) {
 #if defined(__ANDROID__)
   // The dump key asks for a run of frames: a flicker shows in only some.
   if (g_dump_requests.exchange(0, std::memory_order_relaxed) != 0) s.dump_burst = 5;
+#endif
+#if defined(__EMSCRIPTEN__)
+  if (g_dump_requests.exchange(0, std::memory_order_relaxed) != 0) s.key_dump = s.presents + 1;
 #endif
   if (s.dump_burst > 0 && s.key_dump <= s.presents) {
     s.key_dump = s.presents + 1;
@@ -6385,5 +6413,28 @@ std::string Renderer::TakeStats() {
 // GameActivity's volume-down key: dump the next frames.
 extern "C" JNIEXPORT void JNICALL Java_com_lahaine_brokenbond_GameActivity_nativeRequestDump(JNIEnv*, jclass) {
   broken_bond::render::g_dump_requests.store(1, std::memory_order_relaxed);
+}
+#endif
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+extern "C" {
+// Dumps the next presented frame's draws; poll broken_bond_web_dump_size.
+EMSCRIPTEN_KEEPALIVE void broken_bond_web_request_dump() {
+  broken_bond::render::g_web_dump.clear();
+  broken_bond::render::g_dump_requests.store(1, std::memory_order_relaxed);
+}
+EMSCRIPTEN_KEEPALIVE const char* broken_bond_web_dump_text() { return broken_bond::render::g_web_dump.c_str(); }
+// Host pointer to guest physical memory at `physical` (0 before the first draw).
+EMSCRIPTEN_KEEPALIVE const uint8_t* broken_bond_web_guest(uint32_t physical) {
+  const uint8_t* base = broken_bond::render::g_web_base;
+  return base ? broken_bond::render::At(base, broken_bond::render::PhysicalView(physical)) : nullptr;
+}
+EMSCRIPTEN_KEEPALIVE uint32_t broken_bond_web_dump_size() { return uint32_t(broken_bond::render::g_web_dump.size()); }
+// Comma-separated shader key prefixes whose draws are skipped ("" for none).
+EMSCRIPTEN_KEEPALIVE void broken_bond_web_skip_shaders(const char* list) {
+  std::lock_guard<std::mutex> lock(broken_bond::render::g_web_skip_lock);
+  broken_bond::render::g_web_skip = list ? list : "";
+}
 }
 #endif
