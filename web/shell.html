@@ -41,6 +41,12 @@
   }
   if (!query.has('gpu_plugin')) runtimeArguments.push('--gpu_plugin=host');
   if (!query.has('renderer')) runtimeArguments.push('--renderer=native');
+  // Browser defaults from the Shank 2 port: flat per-draw caches and only the
+  // float constants each shader reads. MSAA stays at the native default; the
+  // game draws at the canvas's size (native_resolution_scale=0).
+  for (const [name, value] of [['native_flat_maps', '1'], ['native_trim_constants', '1']]) {
+    if (!query.has(name)) runtimeArguments.push(`--${name}=${value}`);
+  }
   const logElement = document.getElementById('log');
   if (location.hash === '#log') logElement.style.display = 'block';
   const logLines = [];
@@ -62,8 +68,12 @@
     };
   }
   const canvasElement = document.getElementById('canvas');
-  canvasElement.width = Math.round(canvasElement.clientWidth * devicePixelRatio);
-  canvasElement.height = Math.round(canvasElement.clientHeight * devicePixelRatio);
+  // The game draws at the canvas's size; past 2560x1440 the extra pixels
+  // cost the GPU more than they show.
+  const canvasScale = Math.min(devicePixelRatio, 2560 / Math.max(1, canvasElement.clientWidth),
+                               1440 / Math.max(1, canvasElement.clientHeight));
+  canvasElement.width = Math.max(1, Math.round(canvasElement.clientWidth * canvasScale));
+  canvasElement.height = Math.max(1, Math.round(canvasElement.clientHeight * canvasScale));
   window.brokenBond = { started: performance.now(), exitCode: null, shaderErrors: [], frames: 0, fpsTime: 0 };
   window.brokenBond.noteFrame = (draws) => {
     const now = performance.now();
