@@ -81,12 +81,46 @@ async function droppedFiles(items) {
   return files;
 }
 
+async function importFromHost(root, status) {
+  const listing = await fetch('/__game__/manifest.json');
+  if (!listing.ok) throw new Error('Local game folder is not being served. Restart serve.py with --game.');
+  const paths = await listing.json();
+  if (!Array.isArray(paths) || !paths.includes('default.xex')) {
+    throw new Error('Local game listing has no default.xex');
+  }
+  status(`Copying ${paths.length} files from the local game folder...`);
+  await removeIfPresent(root, 'import-ready');
+  await removeIfPresent(root, 'game');
+  const game = await root.getDirectoryHandle('game', {create: true});
+  for (let i = 0; i < paths.length; ++i) {
+    const path = safeRelative(paths[i]);
+    status(`Copying ${i + 1}/${paths.length}: ${path}`);
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    const response = await fetch(`/__game__/${encoded}`);
+    if (!response.ok) throw new Error(`Missing ${path}`);
+    const file = new File([await response.blob()], path.split('/').at(-1));
+    await writeFile(game, path, file);
+  }
+  const marker = await root.getFileHandle('import-ready', {create: true});
+  const writer = await marker.createWritable();
+  await writer.write('1\n');
+  await writer.close();
+  const persistent = await navigator.storage.persist();
+  window.brokenBond.storagePersistent = persistent;
+  if (!persistent) console.warn('The browser may evict game data when storage is low.');
+  status('Checking imported game...');
+}
+
 async function prepareFiles() {
   const panel = document.getElementById('import-panel');
   const status = window.brokenBond.filesStatus;
   const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('broken_bond', {create: true});
   if (await hasImport(root)) return;
   panel.hidden = false;
+  if (new URLSearchParams(location.search).has('host_game')) {
+    await importFromHost(root, status);
+    return;
+  }
   status('Choose your extracted game folder. Files stay in this browser.');
   await new Promise(resolve => {
     let busy = false;
