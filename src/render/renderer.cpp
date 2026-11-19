@@ -1408,6 +1408,89 @@ plume::RenderTextureAddressMode AddressMode(uint32_t clamp) {
 // filter itself with textureLoad. samplerIndex is SamplerFor's key: clamp X in
 // bits 0-2, clamp Y in 3-5, mag filter in 9-10. Border is opaque black, the
 // sampler default the heap used.
+// The same for webSample1D, which Broken Bond's vertex shaders use (216 of
+// them in the cache, ~180 KB of nested ifs each: 16 textures times 16
+// samplers). Since the sampler descriptor carries SamplerFor's key and not a
+// heap index (see CompactWebSample2D), the original function matched no
+// sampler and returned zero. One textureSampleLevel through the heap's
+// linear, repeating sampler; addressing and point filtering are done on the
+// coordinate. Without that sampler, texels are loaded and filtered by hand.
+void CompactWebSample1D(std::string& wgsl) {
+  const size_t begin = wgsl.find("fn webSample1D(");
+  if (begin == std::string::npos) return;
+  const size_t close = wgsl.find("\n}\n", begin);
+  if (close == std::string::npos) return;
+  const size_t end = close + 3;
+  for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+    if (wgsl.find(fmt::format("var g_WebT1D_{}_:", i)) == std::string::npos) return;
+  }
+  const bool hardware = wgsl.find("var g_WebS_0_:") != std::string::npos;
+  std::string code = "fn webDims1D(t: u32) -> i32 {\n  switch t {\n";
+  for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+    code += fmt::format("    case {0}u: {{ return i32(textureDimensions(g_WebT1D_{0}_, 0i)); }}\n", i);
+  }
+  code += "    default: { return 1i; }\n  }\n}\n\n";
+  if (hardware) {
+    code += "fn webSampleU1D(t: u32, u: f32) -> vec4<f32> {\n  switch t {\n";
+    for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+      code += fmt::format("    case {0}u: {{ return textureSampleLevel(g_WebT1D_{0}_, g_WebS_0_, u, 0f); }}\n", i);
+    }
+  } else {
+    code += "fn webTexel1D(t: u32, x: i32) -> vec4<f32> {\n  switch t {\n";
+    for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+      code += fmt::format("    case {0}u: {{ return textureLoad(g_WebT1D_{0}_, x, 0i); }}\n", i);
+    }
+  }
+  code += "    default: { return vec4<f32>(0f, 0f, 0f, 0f); }\n  }\n}\n\n";
+  code += R"WGSL(fn webAxis1D(u: f32, n: f32, mode: u32, nearest: bool) -> f32 {
+  var v = u;
+  if (nearest) {
+    v = (floor(v * n) + 0.5f) / n;
+  }
+  let h = 0.5f / n;
+  switch mode {
+    case 0u: { return v; }
+    case 1u: {
+      let t = fract(v * 0.5f) * 2f;
+      return clamp(select(t, 2f - t, t > 1f), h, 1f - h);
+    }
+    case 2u, 4u: { return clamp(v, h, 1f - h); }
+    case 3u, 5u: { return clamp(abs(v), h, 1f - h); }
+    default: {
+      if (v < 0f || v > 1f) {
+        return -1e30f;
+      }
+      return clamp(v, h, 1f - h);
+    }
+  }
+}
+
+fn webSample1D(textureIndex: ptr<function, u32>, samplerIndex: ptr<function, u32>, texCoord: ptr<function, f32>, offset: ptr<function, f32>) -> vec4<f32> {
+  let t = *textureIndex;
+  let s = *samplerIndex;
+  let n = webDims1D(t);
+  let size = f32(n);
+  let nearest = ((s >> 9u) & 3u) == 0u;
+  let x = webAxis1D(*texCoord + *offset / size, size, s & 7u, nearest);
+  if (x < -1e29f) {
+    return vec4<f32>(0f, 0f, 0f, 1f);
+  }
+)WGSL";
+  if (hardware) {
+    code += "  return webSampleU1D(t, x);\n}\n";
+  } else {
+    code += R"WGSL(  let p = x * size - 0.5f;
+  let i = i32(floor(p));
+  let f = p - floor(p);
+  let a = webTexel1D(t, clamp(i, 0i, n - 1i));
+  let b = webTexel1D(t, clamp(i + 1i, 0i, n - 1i));
+  return mix(a, b, f);
+}
+)WGSL";
+  }
+  wgsl.replace(begin, end - begin, code);
+}
+
 void CompactWebSample2D(std::string& wgsl) {
   const size_t begin = wgsl.find("fn webSample2D(");
   if (begin == std::string::npos) return;
@@ -2950,6 +3033,7 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
       return nullptr;
     }
     CompactWebSample2D(wgsl);
+    CompactWebSample1D(wgsl);
     auto shader = device->createShader(wgsl.data(), wgsl.size(), "main", plume::RenderShaderFormat::WGSL);
 #else
     const uint8_t* smol = spirv.data() + entry->second->spirvOffset;
