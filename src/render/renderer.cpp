@@ -2185,6 +2185,119 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
   plume::RenderDescriptorRange set0_ranges[2];
   uint32_t set0_copies = 0;
 
+  // Game draws get a descriptor set of their own textures, from a pool keyed
+  // by them: texture j of a draw sits in binding j + 1 (its fetch slot), so
+  // the same draw next frame names the same set and its bind group is made
+  // once. A shared 32-slot set rewritten as ~190 textures a frame passed
+  // through it made a new bind group for nearly every draw, ~9000 a second;
+  // the browser frees those only when JavaScript collects them, and in a long
+  // fight D3D12 ran out of descriptor heap: the device was lost, the screen
+  // went black. sets[0] stays for the passes that read pinned slots.
+  uint32_t web_binding = 0;  // fetch slot + 1 while a draw binds its textures
+  std::array<Texture*, kTexture2DCount> draw_tex2d{};
+  struct PooledSet {
+    std::vector<const void*> key;
+    std::unique_ptr<plume::RenderDescriptorSet> set;
+    uint64_t used = 0;
+  };
+  std::unordered_map<uint64_t, std::vector<PooledSet>> set_pool;
+  size_t set_pool_count = 0;
+  uint64_t set_pool_made = 0;
+  std::vector<std::pair<uint64_t, std::unique_ptr<plume::RenderDescriptorSet>>> set_pool_retired;
+  std::vector<const void*> pool_key;
+
+  // The previous draw's textures and set: neighbouring draws mostly sample
+  // the same ones, and then the key, its hash and the pool lookup are skipped.
+  std::array<Texture*, kTexture2DCount> last_tex2d{};
+  std::array<uint32_t, DESCRIPTOR_SLOT_COUNT> last_tex1d{};
+  plume::RenderDescriptorSet* last_pooled = nullptr;
+  uint64_t last_pooled_present = UINT64_MAX;
+
+  plume::RenderDescriptorSet* PooledSet0(const uint32_t* indices) {
+    const uint32_t* tex1d = indices + DESCRIPTOR_KIND_TEXTURE1D * DESCRIPTOR_SLOT_COUNT;
+    if (last_pooled != nullptr && last_pooled_present == presents && draw_tex2d == last_tex2d &&
+        std::memcmp(tex1d, last_tex1d.data(), sizeof(uint32_t) * DESCRIPTOR_SLOT_COUNT) == 0) {
+      return last_pooled;
+    }
+    last_tex2d = draw_tex2d;
+    std::memcpy(last_tex1d.data(), tex1d, sizeof(uint32_t) * DESCRIPTOR_SLOT_COUNT);
+    last_pooled_present = presents;
+    last_pooled = PooledSet0Lookup(indices);
+    return last_pooled;
+  }
+
+  plume::RenderDescriptorSet* PooledSet0Lookup(const uint32_t* indices) {
+    pool_key.clear();
+    for (uint32_t b = 1; b < kTexture2DCount; ++b) {
+      if (Texture* t = draw_tex2d[b]) {
+        pool_key.push_back(reinterpret_cast<const void*>(uintptr_t(b)));
+        pool_key.push_back(t->view ? static_cast<const void*>(t->view.get()) : static_cast<const void*>(t->texture.get()));
+      }
+    }
+    const std::vector<Bound>& slots = bound[0];
+    for (uint32_t slot = 0; slot < DESCRIPTOR_SLOT_COUNT; ++slot) {
+      const uint32_t i1 = indices[DESCRIPTOR_KIND_TEXTURE1D * DESCRIPTOR_SLOT_COUNT + slot];
+      const uint32_t at = kTexture2DCount + i1;
+      if (i1 == 0 || at >= slots.size() || slots[at].texture == nullptr) continue;
+      pool_key.push_back(reinterpret_cast<const void*>(uintptr_t(at)));
+      pool_key.push_back(slots[at].view ? slots[at].view : slots[at].texture);
+    }
+    const uint64_t hash = XXH3_64bits(pool_key.data(), pool_key.size() * sizeof(const void*));
+    std::vector<PooledSet>& bucket = set_pool[hash];
+    for (PooledSet& entry : bucket) {
+      if (entry.key == pool_key) {
+        entry.used = presents;
+        return entry.set.get();
+      }
+    }
+    auto set = device->createDescriptorSet(plume::RenderDescriptorSetDesc(set0_ranges, 2));
+    if (!set) return sets[0].get();
+    for (uint32_t i = 0; i < kTexture2DCount; ++i) {
+      set->setTexture(i, defaults[0].get(), plume::RenderTextureLayout::SHADER_READ);
+    }
+    for (uint32_t i = 0; i < kTexture1DCount; ++i) {
+      set->setTexture(kTexture2DCount + i, defaults[3].get(), plume::RenderTextureLayout::SHADER_READ);
+    }
+    for (uint32_t b = 1; b < kTexture2DCount; ++b) {
+      if (Texture* t = draw_tex2d[b]) {
+        set->setTexture(b, t->texture.get(), plume::RenderTextureLayout::SHADER_READ, t->view.get());
+      }
+    }
+    for (uint32_t slot = 0; slot < DESCRIPTOR_SLOT_COUNT; ++slot) {
+      const uint32_t i1 = indices[DESCRIPTOR_KIND_TEXTURE1D * DESCRIPTOR_SLOT_COUNT + slot];
+      const uint32_t at = kTexture2DCount + i1;
+      if (i1 == 0 || at >= slots.size() || slots[at].texture == nullptr) continue;
+      set->setTexture(at, static_cast<plume::RenderTexture*>(const_cast<void*>(slots[at].texture)), slots[at].layout,
+                      static_cast<plume::RenderTextureView*>(const_cast<void*>(slots[at].view)));
+    }
+    plume::RenderDescriptorSet* made = set.get();
+    bucket.push_back({pool_key, std::move(set), presents});
+    ++set_pool_count;
+    ++set_pool_made;
+    return made;
+  }
+
+  // Sets no draw named for a while go, three frames after their last use.
+  void TrimSetPool() {
+    while (!set_pool_retired.empty() && set_pool_retired.front().first + 3 < presents) {
+      set_pool_retired.erase(set_pool_retired.begin());
+    }
+    if (set_pool_count < 4096) return;
+    for (auto it = set_pool.begin(); it != set_pool.end();) {
+      std::vector<PooledSet>& bucket = it->second;
+      for (size_t i = 0; i < bucket.size();) {
+        if (bucket[i].used + 600 < presents) {
+          set_pool_retired.emplace_back(presents, std::move(bucket[i].set));
+          bucket.erase(bucket.begin() + i);
+          --set_pool_count;
+        } else {
+          ++i;
+        }
+      }
+      it = bucket.empty() ? set_pool.erase(it) : std::next(it);
+    }
+  }
+
   void MarkHeapUsed(uint32_t heap_index) {
     if (heap_used.size() <= heap_index) heap_used.resize(heap_index + 1, 0);
     heap_used[heap_index] = presents + 1;
@@ -3139,6 +3252,13 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
   // pinned by this draw, or held for the whole frame, is not reused.
   uint32_t BindTexture2D(Texture& texture) {
     if (!texture.texture) return 0;
+#if defined(__EMSCRIPTEN__)
+    if (web_binding != 0) {
+      if (web_binding >= kTexture2DCount) return 0;
+      draw_tex2d[web_binding] = &texture;
+      return web_binding;
+    }
+#endif
     if (texture.index != 0 && texture.index < kTexture2DCount && texture_slot[texture.index] == &texture) {
       texture_stamp[texture.index] = ++texture_bind;
       if (texture_pin[texture.index] != ~uint32_t(0)) texture_pin[texture.index] = texture_draw;
@@ -3853,6 +3973,7 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
   // which holds until the next BeginFrame.
   struct DrawOp {
     Target* target = nullptr;
+    plume::RenderDescriptorSet* set0 = nullptr;  // the draw's own textures (web), bound last
     uint64_t target_id = 0;
     uint32_t cpu = 0;  // index into frame_vs and frame_shared
     plume::RenderPipeline* pipeline = nullptr;
@@ -3951,6 +4072,7 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
 
   // ExecuteDraw's command list calls, with the target size at queue time.
   void RecordDraw(const DrawOp& op, uint32_t target_width, uint32_t target_height) {
+    if (op.set0) commands->setGraphicsDescriptorSet(op.set0, 0);
     if (bound_pipeline != op.pipeline) {
       commands->setPipeline(op.pipeline);
       bound_pipeline = op.pipeline;
@@ -5073,6 +5195,9 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
   alignas(16) uint8_t shared_cpu[gfx::kSharedConstantsBytes] = {};
   auto* indices = reinterpret_cast<uint32_t*>(shared_cpu);
   bool uploaded = false;
+#if defined(__EMSCRIPTEN__)
+  s.draw_tex2d.fill(nullptr);
+#endif
   for (uint32_t slot = 0; slot < DESCRIPTOR_SLOT_COUNT; ++slot) {
     uint32_t words[6];
     for (uint32_t w = 0; w < 6; ++w) words[w] = Be32(base, device + kDeviceFetch + 24 * slot + 4 * w);
@@ -5080,6 +5205,26 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     std::memcpy(&fetch, words, sizeof(words));
     if (uint32_t(fetch.type) != 2) continue;
     State::FetchMemo& memo = s.fetch_memo[slot];
+#if defined(__EMSCRIPTEN__)
+    // The draw's own textures are in its own set (State::PooledSet0): a
+    // remembered fetch names its texture, not a shared slot.
+    const auto slot_owner = [&](uint32_t index) -> const void* {
+      return index != 0 && index < kTexture2DCount ? s.draw_tex2d[index] : nullptr;
+    };
+    if (memo.generation == s.fetch_generation && std::memcmp(memo.words, words, sizeof(words)) == 0) {
+      indices[DESCRIPTOR_KIND_SAMPLER * DESCRIPTOR_SLOT_COUNT + slot] = memo.sampler;
+      if (memo.kind != UINT32_MAX) indices[memo.kind * DESCRIPTOR_SLOT_COUNT + slot] = memo.index;
+      if (memo.index_2d != 0) indices[DESCRIPTOR_KIND_TEXTURE2D * DESCRIPTOR_SLOT_COUNT + slot] = memo.index_2d;
+      if (memo.kind == DESCRIPTOR_KIND_TEXTURE2D && memo.index != 0 && memo.index < kTexture2DCount) {
+        s.draw_tex2d[memo.index] = static_cast<State::Texture*>(const_cast<void*>(memo.owner));
+      }
+      if (memo.index_2d != 0 && memo.index_2d < kTexture2DCount) {
+        s.draw_tex2d[memo.index_2d] = static_cast<State::Texture*>(const_cast<void*>(memo.owner_2d));
+      }
+      ++s.fetch_memo_hits;
+      continue;
+    }
+#else
     const auto slot_owner = [&](uint32_t index) -> const void* {
       return index != 0 && index < kTexture2DCount ? s.texture_slot[index] : nullptr;
     };
@@ -5094,6 +5239,7 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
       ++s.fetch_memo_hits;
       continue;
     }
+#endif
     ++s.fetch_memo_misses;
     {
     }
@@ -5118,7 +5264,9 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
         as_2d.size_2d.stack_depth = 0;
         uint32_t words_2d[6];
         std::memcpy(words_2d, &as_2d, sizeof(words_2d));
+        s.web_binding = slot + 1;
         index_2d = s.Texture2DFor(words_2d, as_2d, base, uploaded);
+        s.web_binding = 0;
         indices[DESCRIPTOR_KIND_TEXTURE2D * DESCRIPTOR_SLOT_COUNT + slot] = index_2d;
         static bool logged = false;
         if (!logged) {
@@ -5136,7 +5284,13 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     } else if (uint32_t(fetch.dimension) == 1) {
       const auto t0 = s.timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       kind = DESCRIPTOR_KIND_TEXTURE2D;
+#if defined(__EMSCRIPTEN__)
+      s.web_binding = slot + 1;
+#endif
       indices[kind * DESCRIPTOR_SLOT_COUNT + slot] = s.Texture2DFor(words, fetch, base, uploaded);
+#if defined(__EMSCRIPTEN__)
+      s.web_binding = 0;
+#endif
       if (s.timing) {
         s.ms_texture += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       }
@@ -5151,12 +5305,7 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     memo.owner_2d = slot_owner(index_2d);
   }
 #if defined(__EMSCRIPTEN__)
-  for (uint32_t slot = 0; slot < DESCRIPTOR_SLOT_COUNT; ++slot) {
-    const uint32_t index_2d = indices[DESCRIPTOR_KIND_TEXTURE2D * DESCRIPTOR_SLOT_COUNT + slot];
-    if (index_2d != 0) s.MarkHeapUsed(index_2d);
-    const uint32_t index_1d = indices[DESCRIPTOR_KIND_TEXTURE1D * DESCRIPTOR_SLOT_COUNT + slot];
-    if (index_1d != 0) s.MarkHeapUsed(kTexture2DCount + index_1d);
-  }
+  plume::RenderDescriptorSet* const draw_set0 = s.PooledSet0(indices);
 #endif
   s.Lap(11);
   const uint32_t bools0 = Be32(base, device + kDeviceBools);
@@ -5338,6 +5487,11 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
       op.key_strict = interp::MixFloats(op.key_no_textures, s.VsCpu(op) + 12 * 4, 12);
     }
   }
+#if defined(__EMSCRIPTEN__)
+  // Bound in RecordDraw, after ExecuteDraw's target switch rebinds the shared
+  // sets (sets[0] too): bound earlier, a draw on a new target read the wrong set.
+  op.set0 = draw_set0;
+#endif
   s.ExecuteDraw(op);
   s.AdvanceTextureDraw();
   s.Record(op);
@@ -5949,6 +6103,9 @@ void Renderer::Present(uint32_t frontbuffer, const uint8_t* base) {
     REXLOG_INFO("native: wrote {}", path);
   }
   ++s.presents;
+#if defined(__EMSCRIPTEN__)
+  s.TrimSetPool();
+#endif
   g_watch_frame.store(uint32_t(s.presents), std::memory_order_relaxed);
   ++s.fetch_generation;
 #if defined(__EMSCRIPTEN__)
@@ -6116,6 +6273,9 @@ std::string Renderer::TakeStats() {
   if (s.outline_dump) out += fmt::format(" outline_dump={}", s.outline_dump);
 #if defined(__EMSCRIPTEN__)
   out += fmt::format(" set0_copies={}", s.set0_copies);
+#if defined(__EMSCRIPTEN__)
+  out += fmt::format(" pool={}/{}", s.set_pool_count, s.set_pool_made);
+#endif
   s.set0_copies = 0;
 #endif
   for (const auto& [reason, count] : s.skipped) out += fmt::format(" | {}: {}", reason, count);
