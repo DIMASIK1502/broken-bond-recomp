@@ -1399,6 +1399,78 @@ plume::RenderTextureAddressMode AddressMode(uint32_t clamp) {
   }
 }
 
+#if defined(__EMSCRIPTEN__)
+// The shader cache's webSample2D picks one of 32 textures and one of 16
+// samplers with nested ifs: 544 textureSampleLevel calls, 500 KB of WGSL in
+// every pixel shader. The browser spends seconds compiling each pipeline, and
+// the draws stay skipped (black) until it is done. Every call samples mip 0,
+// so this replacement loads texels and does the addressing and the bilinear
+// filter itself: 32 textureLoads. samplerIndex is SamplerFor's key: clamp X in
+// bits 0-2, clamp Y in 3-5, mag filter in 9-10. Border is opaque black, the
+// sampler default the heap used.
+void CompactWebSample2D(std::string& wgsl) {
+  const size_t begin = wgsl.find("fn webSample2D(");
+  if (begin == std::string::npos) return;
+  const size_t close = wgsl.find("\n}\n", begin);
+  if (close == std::string::npos) return;
+  const size_t end = close + 3;
+  for (uint32_t i = 0; i < gfx::kWebTexture2DCount; ++i) {
+    if (wgsl.find(fmt::format("var g_WebT2D_{}_:", i)) == std::string::npos) return;
+  }
+  std::string load = "fn webTexel2D(t: u32, c: vec2<i32>) -> vec4<f32> {\n  switch t {\n";
+  std::string dims = "fn webDims2D(t: u32) -> vec2<i32> {\n  switch t {\n";
+  for (uint32_t i = 0; i < gfx::kWebTexture2DCount; ++i) {
+    load += fmt::format("    case {}u: {{ return textureLoad(g_WebT2D_{}_, c, 0i); }}\n", i, i);
+    dims += fmt::format("    case {}u: {{ return vec2<i32>(textureDimensions(g_WebT2D_{}_, 0i)); }}\n", i, i);
+  }
+  load += "    default: { return vec4<f32>(0f, 0f, 0f, 0f); }\n  }\n}\n\n";
+  dims += "    default: { return vec2<i32>(1i, 1i); }\n  }\n}\n\n";
+  const char* sample = R"WGSL(fn webAddress(i: i32, n: i32, mode: u32) -> i32 {
+  switch mode {
+    case 0u: { return ((i % n) + n) % n; }
+    case 1u: {
+      let m = ((i % (2i * n)) + 2i * n) % (2i * n);
+      return select(2i * n - 1i - m, m, m < n);
+    }
+    case 2u, 4u: { return clamp(i, 0i, n - 1i); }
+    case 3u, 5u: { return clamp(select(i, -i - 1i, i < 0i), 0i, n - 1i); }
+    default: { return select(i, -1i, i < 0i || i >= n); }
+  }
+}
+
+fn webFetch2D(t: u32, s: u32, c: vec2<i32>, n: vec2<i32>) -> vec4<f32> {
+  let x = webAddress(c.x, n.x, s & 7u);
+  let y = webAddress(c.y, n.y, (s >> 3u) & 7u);
+  if (x < 0i || y < 0i) {
+    return vec4<f32>(0f, 0f, 0f, 1f);
+  }
+  return webTexel2D(t, vec2<i32>(x, y));
+}
+
+fn webSample2D(textureIndex: ptr<function, u32>, samplerIndex: ptr<function, u32>, texCoord: ptr<function, vec2<f32>>, offset: ptr<function, vec2<f32>>) -> vec4<f32> {
+  let t = *textureIndex;
+  let s = *samplerIndex;
+  let n = webDims2D(t);
+  let size = vec2<f32>(n);
+  let uv = *texCoord + *offset / size;
+  if (((s >> 9u) & 3u) == 0u) {
+    return webFetch2D(t, s, vec2<i32>(floor(uv * size)), n);
+  }
+  let p = uv * size - vec2<f32>(0.5f, 0.5f);
+  let base = floor(p);
+  let f = p - base;
+  let i = vec2<i32>(base);
+  let a = webFetch2D(t, s, i, n);
+  let b = webFetch2D(t, s, i + vec2<i32>(1i, 0i), n);
+  let c = webFetch2D(t, s, i + vec2<i32>(0i, 1i), n);
+  let d = webFetch2D(t, s, i + vec2<i32>(1i, 1i), n);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+)WGSL";
+  wgsl.replace(begin, end - begin, load + dims + sample);
+}
+#endif
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -2601,6 +2673,7 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
       shaders.emplace(key, nullptr);
       return nullptr;
     }
+    CompactWebSample2D(wgsl);
     auto shader = device->createShader(wgsl.data(), wgsl.size(), "main", plume::RenderShaderFormat::WGSL);
 #else
     const uint8_t* smol = spirv.data() + entry->second->spirvOffset;
@@ -2617,6 +2690,12 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
     const uint32_t key = uint32_t(fetch.clamp_x) | (uint32_t(fetch.clamp_y) << 3) |
                          (uint32_t(fetch.clamp_z) << 6) | (uint32_t(fetch.mag_filter) << 9) |
                          (uint32_t(fetch.min_filter) << 11) | (uint32_t(fetch.mip_filter) << 13);
+#if defined(__EMSCRIPTEN__)
+    // The browser shaders filter and address by hand (see CompactWebSample2D):
+    // the descriptor carries this key, not a heap index, so there is no cap
+    // on sampler states and no sampler binding to pick.
+    return key;
+#endif
     auto found = sampler_index.find(key);
     if (found != sampler_index.end()) return found->second;
     if (samplers.size() >= kSamplerCount) return 0;
