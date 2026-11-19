@@ -1,0 +1,490 @@
+diff --git a/include/rex/audio/xma/context.h b/include/rex/audio/xma/context.h
+index d7d477e..7ea38bb 100644
+--- a/include/rex/audio/xma/context.h
++++ b/include/rex/audio/xma/context.h
+@@ -13,6 +13,7 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <mutex>
+ 
+ #include <rex/kernel.h>
+@@ -315,6 +316,8 @@ class XmaContext {
+   // and decode when the real second half arrives. Zero-filling the tail
+   // desyncs ffmpeg ("skip -9 bits") and the sample countdown never finishes.
+   bool split_hold_ = false;
++  // When the title last kicked this context (see Work()).
++  std::chrono::steady_clock::time_point kicked_at_{};
+   uint32_t split_frame_size_ = 0;
+   uint32_t split_relative_offset_ = 0;
+   uint64_t split_since_ms_ = 0;
+diff --git a/include/rex/audio/xma/decoder.h b/include/rex/audio/xma/decoder.h
+index df00f06..8f0c4de 100644
+--- a/include/rex/audio/xma/decoder.h
++++ b/include/rex/audio/xma/decoder.h
+@@ -49,6 +49,12 @@ class XmaDecoder {
+   uint32_t ReadRegister(uint32_t addr);
+   void WriteRegister(uint32_t addr, uint32_t value);
+ 
++  // Wakes the worker for another pass over enabled contexts. The host audio
++  // driver calls this after each guest mix, when titles free output space.
++  void Nudge() {
++    if (work_event_) work_event_->Set();
++  }
++
+   bool is_paused() const { return paused_; }
+   void Pause();
+   void Resume();
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index ea807b6..5737e70 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -9,6 +9,7 @@
+ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+ */
+ 
++#include <atomic>
+ #include <algorithm>
+ #include <chrono>
+ #include <cstring>
+@@ -99,13 +100,35 @@ bool XmaContext::Work() {
+   }
+ 
+   std::lock_guard<std::mutex> lock(lock_);
++#if !defined(__EMSCRIPTEN__)
+   set_is_enabled(false);
++#endif
++  // In the browser a kicked context stays enabled while it is only waiting
++  // for room in its output ring, as on the hardware, which resumes once the
++  // title consumes. The worker revisits it. Waiting for the next kick instead
++  // hands FMOD one frame per stream-thread pass (every ~11 ms), a little under
++  // a 44.1 kHz stream's need: the music rasps, runs slow, and FMOD drops the
++  // starving stream. A pass that writes nothing for another reason (finished
++  // voice, no input, a decode error) disables it until the next kick; left
++  // enabled, those were revisited every millisecond and logged each time.
++#if defined(__EMSCRIPTEN__)
++  // Not within 300 ms of a kick, though: a voice just started (a punch's
++  // whoosh) often has nothing to decode on the first pass after its kick,
++  // and disabled then it waited for FMOD's next kick, a few hundred ms: the
++  // sound came after the animation.
++  const auto idle = [this] {
++    if (std::chrono::steady_clock::now() - kicked_at_ > std::chrono::milliseconds(300)) set_is_enabled(false);
++  };
++#else
++  const auto idle = [] {};
++#endif
+ 
+   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
+   XMA_CONTEXT_DATA data(context_ptr);
+   const XMA_CONTEXT_DATA initial_data = data;
+ 
+   if (!data.output_buffer_valid) {
++    idle();
+     return true;
+   }
+ 
+@@ -114,6 +137,7 @@ bool XmaContext::Work() {
+   // Consume-only context: no input, just drain remaining subframes.
+   if (data.IsConsumeOnlyContext()) {
+     if (current_frame_remaining_subframes_ == 0) {
++      idle();
+       return true;
+     }
+     Consume(&output_rb, &data);
+@@ -133,13 +157,45 @@ bool XmaContext::Work() {
+     return true;
+   }
+ 
++  const int32_t remaining_before = remaining_subframe_blocks_in_output_buffer_;
++  uint32_t passes = 0;
+   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
++    const int32_t remaining_was = remaining_subframe_blocks_in_output_buffer_;
++    const uint32_t read_was = data.input_buffer_read_offset;
++    const uint32_t buffer_was = data.current_buffer;
++    const uint32_t valid_was = data.input_buffer_0_valid | (data.input_buffer_1_valid << 1);
++    const uint32_t subframes_was = current_frame_remaining_subframes_;
+     Decode(&data);
+     Consume(&output_rb, &data);
+ 
+     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
+       break;
+     }
++    // A pass that moved nothing (the read offset at a packet's end with both
++    // inputs still marked valid: "There are no bits to copy!") ran this loop
++    // forever, holding the context's lock and the thread that kicked it. In
++    // the browser that thread held the game's critical section too, and the
++    // game froze in a fight with its last sound looping.
++    const uint32_t valid_now = data.input_buffer_0_valid | (data.input_buffer_1_valid << 1);
++#if defined(__EMSCRIPTEN__)
++    if (remaining_subframe_blocks_in_output_buffer_ == remaining_was && data.input_buffer_read_offset == read_was &&
++        data.current_buffer == buffer_was && valid_now == valid_was && current_frame_remaining_subframes_ == subframes_was) {
++      break;
++    }
++    if (++passes >= 256) {
++      static std::atomic<bool> logged{false};
++      if (!logged.exchange(true)) REXAPU_ERROR("XmaContext {}: decode loop stopped after {} passes", id(), passes);
++      break;
++    }
++#else
++    (void)remaining_was;
++    (void)read_was;
++    (void)buffer_was;
++    (void)valid_now;
++    (void)valid_was;
++    (void)subframes_was;
++    (void)passes;
++#endif
+   }
+ 
+   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
+@@ -153,6 +209,9 @@ bool XmaContext::Work() {
+   if (output_rb.empty() && !data.IsAnyInputBufferValid() && !split_hold_) {
+     data.output_buffer_valid = 0;
+   }
++  if (remaining_subframe_blocks_in_output_buffer_ >= remaining_before) {
++    idle();
++  }
+ 
+   StoreContextMerged(data, initial_data, context_ptr);
+   return true;
+@@ -161,6 +220,7 @@ bool XmaContext::Work() {
+ void XmaContext::Enable() {
+   std::lock_guard<std::mutex> lock(lock_);
+   set_is_enabled(true);
++  kicked_at_ = std::chrono::steady_clock::now();
+ }
+ 
+ bool XmaContext::Block(bool poll) {
+@@ -358,8 +418,19 @@ memory::RingBuffer XmaContext::PrepareOutputRingBuffer(XMA_CONTEXT_DATA* data) {
+   memory::RingBuffer output_rb(output_buffer, output_capacity);
+   output_rb.set_read_offset(output_read_offset);
+   output_rb.set_write_offset(output_write_offset);
++  // Keep one block free. With the ring full, write == read reads as empty to
++  // the title (FMOD's XMA stream codec sees 0 samples, keeps feeding input,
++  // and the next pass overwrites unread PCM: the music bank prebuffer laps
++  // the whole track and the skull waits). Clearing output_buffer_valid to
++  // mark full instead makes FMOD stop kicking the voice. One block short of
++  // full is never ambiguous.
++#if defined(__EMSCRIPTEN__)
++  remaining_subframe_blocks_in_output_buffer_ =
++      std::max<int32_t>(0, static_cast<int32_t>(output_rb.write_count()) / kOutputBytesPerBlock - 1);
++#else
+   remaining_subframe_blocks_in_output_buffer_ =
+       static_cast<int32_t>(output_rb.write_count()) / kOutputBytesPerBlock;
++#endif
+ 
+   return output_rb;
+ }
+diff --git a/src/audio/xma_decoder.cpp b/src/audio/xma_decoder.cpp
+index a0a178d..1f731cf 100644
+--- a/src/audio/xma_decoder.cpp
++++ b/src/audio/xma_decoder.cpp
+@@ -156,11 +156,27 @@ void XmaDecoder::WorkerThreadMain() {
+       resume_fence_.Wait();
+     }
+ 
++#if defined(__EMSCRIPTEN__)
++    // Contexts stay enabled (see XmaContext::Work), so a pass that touched
++    // one is not a reason to spin. Come back after a short wait, sooner on a
++    // kick, for as long as any context is enabled.
++    (void)did_work;
++    bool any_enabled = false;
++    for (uint32_t n = 0; n < kContextCount && !any_enabled; n++) {
++      any_enabled = contexts_[n].is_allocated() && contexts_[n].is_enabled();
++    }
++    if (any_enabled) {
++      rex::thread::Wait(work_event_.get(), false, std::chrono::milliseconds(1));
++    } else {
++      rex::thread::Wait(work_event_.get(), false);
++    }
++#else
+     if (did_work) {
+       continue;
+     }
+     // No work done this iteration, block until signaled.
+     rex::thread::Wait(work_event_.get(), false);
++#endif
+   }
+ }
+ 
+@@ -295,6 +311,14 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+     }
+     // Decode inline. waiting on the worker sweep stalls the realtime
+     // audio thread 50-100ms during kick bursts.
++#if defined(__EMSCRIPTEN__)
++    // In the browser the kicking thread holds the title's sound lock, which
++    // the game thread also takes: decoding here kept the game waiting for 36%
++    // of its frame in a fight, and a decode that never finished froze it. The
++    // worker, woken now and revisiting enabled contexts every millisecond,
++    // decodes instead, as the hardware would.
++    kicked_value = 0;
++#endif
+     for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
+       if (kicked_value & 1) {
+         uint32_t context_id = base_context_id + i;
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 81d97bd..ccd4ff3 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -6,6 +6,7 @@
+  * @license     BSD 3-Clause License
+  */
+ 
++#include <algorithm>
+ #include <rex/platform.h>
+ #include <rex/thread.h>
+ 
+@@ -221,7 +222,47 @@ void SyncMemory() {
+   __sync_synchronize();
+ }
+ 
++#if defined(__EMSCRIPTEN__)
++namespace {
++// How far a timed wait overshoots in this browser, in microseconds. A worker's
++// Atomics.wait rounds up to the host timer: about 2 ms on a fine timer and
++// 15.6 ms on Windows' default one. The estimate follows the worst recent
++// overshoot and decays slowly when the timer becomes finer.
++std::atomic<int64_t> g_sleep_overshoot_us{2000};
++
++void PreciseSleep(std::chrono::microseconds duration) {
++  using clock = std::chrono::steady_clock;
++  const auto start = clock::now();
++  const auto deadline = start + duration;
++  const int64_t estimate = g_sleep_overshoot_us.load(std::memory_order_relaxed);
++  const int64_t coarse_us = duration.count() - estimate - 250;
++  if (coarse_us > 0) {
++    timespec rqtp = DurationToTimeSpec(std::chrono::microseconds(coarse_us));
++    while (nanosleep(&rqtp, &rqtp) == -1 && errno == EINTR) {
++    }
++    const int64_t over =
++        std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - start).count() -
++        coarse_us;
++    const int64_t decayed = estimate - estimate / 32;
++    g_sleep_overshoot_us.store(std::clamp<int64_t>(std::max(over, decayed), 500, 20000),
++                               std::memory_order_relaxed);
++  }
++  while (clock::now() < deadline) {
++    sched_yield();
++  }
++}
++}  // namespace
++#endif
++
+ void Sleep(std::chrono::microseconds duration) {
++#if defined(__EMSCRIPTEN__)
++  // Guest Sleep(1) and Sleep(10) pace FMOD's stream thread. A timed wait here
++  // lasts up to 15 ms whatever was asked, so the stream decodes a third of
++  // what it plays and the music rasps. Sleep coarsely for the part the timer
++  // can be trusted with and yield-spin the rest.
++  PreciseSleep(duration);
++  return;
++#endif
+   timespec rqtp = DurationToTimeSpec(duration);
+   timespec rmtp = {};
+   auto p_rqtp = &rqtp;
+@@ -252,7 +293,13 @@ SleepResult AlertableSleep(std::chrono::microseconds duration) {
+       return SleepResult::kSuccess;
+     }
+     auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
++#if defined(__EMSCRIPTEN__)
++    // Sleep() spins out what the browser timer cannot hit, so 1 ms slices
++    // would spin the whole wait. Larger slices still check for APCs often.
++    Sleep(std::min(remaining, std::chrono::microseconds(4000)));
++#else
+     Sleep(std::min(remaining, std::chrono::microseconds(1000)));
++#endif
+   }
+ }
+ 
+@@ -316,6 +363,36 @@ class PosixConditionBase {
+   virtual ~PosixConditionBase() = default;
+   virtual bool Signal() = 0;
+ 
++  // One channel every multi-object waiter sleeps on. Each change that can
++  // make a handle signaled bumps the generation, so WaitMultiple wakes at
++  // once instead of polling. A 1 ms poll is 2 ms or more in a browser
++  // worker (and up to 15.6 ms on a Windows timer), and the guest audio and
++  // job threads chain several such waits per 5.3 ms buffer.
++  // Lock order: a handle's mutex_, then AnyMutex().
++  static std::mutex& AnyMutex() {
++    static std::mutex mutex;
++    return mutex;
++  }
++  static std::condition_variable& AnyCond() {
++    static std::condition_variable cond;
++    return cond;
++  }
++  static uint64_t& AnyGeneration() {
++    static uint64_t generation = 0;
++    return generation;
++  }
++  static void NotifyAny() {
++#if !defined(__EMSCRIPTEN__)
++    // Native waiters keep their 1 ms poll (below); nothing sleeps on this.
++    return;
++#endif
++    {
++      std::lock_guard<std::mutex> lock(AnyMutex());
++      ++AnyGeneration();
++    }
++    AnyCond().notify_all();
++  }
++
+   WaitResult Wait(std::chrono::milliseconds timeout) {
+     bool executed;
+     auto predicate = [this] { return this->signaled(); };
+@@ -422,6 +499,12 @@ class PosixConditionBase {
+         }
+       }
+ 
++      uint64_t seen_generation = 0;
++      if (!condition_met) {
++        std::lock_guard<std::mutex> any_lock(AnyMutex());
++        seen_generation = AnyGeneration();
++      }
++
+       if (condition_met) {
+         if (wait_all) {
+           for (size_t i = 0; i < handles.size(); ++i) {
+@@ -440,6 +523,16 @@ class PosixConditionBase {
+         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+       }
+ 
++#if defined(__EMSCRIPTEN__)
++      // The generation was read while every handle was locked, so a signal
++      // that lands after the check above has already bumped it.
++      auto wake_by = now + std::chrono::milliseconds(100);
++      if (end_time < wake_by) wake_by = end_time;
++      std::unique_lock<std::mutex> any_lock(AnyMutex());
++      AnyCond().wait_until(any_lock, wake_by,
++                           [seen_generation] { return AnyGeneration() != seen_generation; });
++#else
++      (void)seen_generation;
+       if (timeout == std::chrono::milliseconds::max()) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+       } else {
+@@ -447,6 +540,7 @@ class PosixConditionBase {
+         auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+         std::this_thread::sleep_for(sleep_time);
+       }
++#endif
+     }
+   }
+ 
+@@ -479,6 +573,7 @@ class PosixCondition<Event> : public PosixConditionBase {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+     signal_ = true;
+     cond_.notify_all();
++    NotifyAny();
+     return true;
+   }
+ 
+@@ -516,6 +611,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+     }
+     count_ += release_count;
+     cond_.notify_all();
++    NotifyAny();
+     return true;
+   }
+ 
+@@ -548,6 +644,7 @@ class PosixCondition<Mutant> : public PosixConditionBase {
+       // Free to be acquired by another thread
+       if (count_ == 0) {
+         cond_.notify_all();
++        NotifyAny();
+       }
+       return true;
+     }
+@@ -580,6 +677,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
+     std::lock_guard<std::mutex> lock(mutex_);
+     signal_ = true;
+     cond_.notify_all();
++    NotifyAny();
+     return true;
+   }
+ 
+@@ -1015,6 +1113,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       exit_code_ = exit_code;
+       signaled_ = true;
+       cond_.notify_all();
++      NotifyAny();
+     }
+     if (is_current_thread) {
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+@@ -1491,6 +1590,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+     thread->handle_.exit_code_ = 0;
+     thread->handle_.signaled_ = true;
+     thread->handle_.cond_.notify_all();
++    PosixConditionBase::NotifyAny();
+   }
+ 
+   current_thread_ = nullptr;
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+index 29b7439..f19f0da 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -13,6 +13,7 @@
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <atomic>
+ #include <iostream>
+ #include <string>
+@@ -409,7 +410,55 @@ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+ 
+   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
+     // Create a full waiter.
++#if defined(__EMSCRIPTEN__)
++    // A wait past 2 s names the owner once: a hang in the browser otherwise
++    // shows only the thread that waits.
++    uint64_t timeout = static_cast<uint64_t>(-20000000LL);
++    bool reported = false;
++    while (xeKeWaitForSingleObject(reinterpret_cast<void*>(cs.host_address()), 8, 0, 0, &timeout) ==
++           X_STATUS_TIMEOUT) {
++      if (reported) continue;
++      reported = true;
++      const uint32_t owner = cs->owning_thread;
++      // A thread's lr and the return addresses up its stack: the back chain
++      // is at 0(r1), and each frame saved its lr at -8 of the frame above.
++      const auto chain = [](XThread* thread) {
++        std::string text;
++        if (thread == nullptr || thread->thread_state() == nullptr) return text;
++        auto* ctx = thread->thread_state()->context();
++        if (ctx == nullptr) return text;
++        char buf[24];
++        std::snprintf(buf, sizeof(buf), " lr %08X:", uint32_t(ctx->lr));
++        text += buf;
++        uint32_t sp = ctx->r1.u32;
++        auto* memory = REX_KERNEL_STATE()->memory();
++        for (int depth = 0; depth < 10 && sp != 0; ++depth) {
++          const auto* back = memory->TranslateVirtual<const uint32_t*>(sp);
++          if (back == nullptr) break;
++          const uint32_t up = rex::byte_swap(*back);
++          if (up <= sp || up - sp > 0x100000) break;
++          const auto* saved = memory->TranslateVirtual<const uint32_t*>(up - 8);
++          if (saved == nullptr) break;
++          std::snprintf(buf, sizeof(buf), " %08X", rex::byte_swap(*saved));
++          text += buf;
++          sp = up;
++        }
++        return text;
++      };
++      std::string owner_name = "?";
++      for (auto& thread : REX_KERNEL_OBJECTS()->GetObjectsByType<XThread>()) {
++        if (thread->guest_object() == owner) {
++          owner_name = "id " + std::to_string(thread->thread_id()) + chain(thread.get());
++        }
++      }
++      owner_name += " | waiter" + chain(XThread::GetCurrentThread());
++      std::cout << "broken_bond web: critical section " << std::hex << cs.guest_address() << " waited 2 s by "
++                << XThread::GetCurrentThread()->name() << " (" << cur_thread << "), held by " << owner_name << " ("
++                << owner << ") recursion " << std::dec << cs->recursion_count << std::endl;
++    }
++#else
+     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs.host_address()), 8, 0, 0, nullptr);
++#endif
+   }
+ 
+   assert_true(cs->owning_thread == 0);
