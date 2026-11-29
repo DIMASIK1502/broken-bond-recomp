@@ -84,6 +84,12 @@ enum Id : int {
     IDC_READBACK,
     IDC_SAVE,
     IDC_PLAY,
+    IDC_RENDERER,
+    IDC_NSCALE,
+    IDC_NMSAA,
+    IDC_NINTERP,
+    IDC_NLATENCY,
+    IDC_NATIVE_NOTE,
 };
 
 const wchar_t* kKeyIds[] = {
@@ -231,6 +237,13 @@ bool json_raw(const string& j, const string& key, string& out) {
 
 struct Settings {
     string preset = "quality";
+    // "native": this port's Vulkan renderer (--gpu_plugin=host --renderer=native).
+    // "xenos": ReXGlue's Xenos GPU emulation on D3D12.
+    string renderer = "native";
+    double native_scale = 0.0;  // native_resolution_scale; 0 = the window's size
+    int native_msaa = 4;
+    bool native_interpolate = false;
+    bool native_low_latency = false;
     string input_mode = "keyboard";
     string input_backend = "sdl";
     bool guide_button = false;
@@ -278,7 +291,21 @@ int preset_resolution_scale(const string& name) {
     return 2;
 }
 
+// Native renderer: internal resolution as a multiple of 1280x720.
+double preset_native_scale(const string& name) {
+    int w = 1920, h = 1080;
+    desktop_size(w, h);
+    (void)h;
+    if (name == "performance") return 1.0;
+    if (name == "medium") return w >= 2560 ? 1.5 : 1.0;
+    return 0.0;  // quality: the window's own size
+}
+
 void apply_preset_values(Settings& s, const string& name) {
+    if (name == "performance" || name == "medium" || name == "quality") {
+        s.native_scale = preset_native_scale(name);
+        s.native_msaa = name == "performance" ? 1 : name == "medium" ? 2 : 4;
+    }
     if (name == "performance") {
         s.resolution_scale = preset_resolution_scale(name);
         s.present_effect = "bilinear";
@@ -363,6 +390,13 @@ Settings load_settings(const wstring& dir) {
     string j = read_file_u8(dir + L"\\launcher.json");
     if (j.empty()) return s;
     s.preset = json_str(j, "preset", s.preset);
+    s.renderer = json_str(j, "renderer", s.renderer);
+    if (s.renderer != "xenos") s.renderer = "native";
+    s.native_scale = json_double(j, "native_resolution_scale", s.native_scale);
+    s.native_msaa = json_int(j, "native_msaa", s.native_msaa);
+    if (s.native_msaa != 1 && s.native_msaa != 2) s.native_msaa = 4;
+    s.native_interpolate = json_bool(j, "native_interpolate", s.native_interpolate);
+    s.native_low_latency = json_bool(j, "native_low_latency", s.native_low_latency);
     s.mnk_mode = json_bool(j, "mnk_mode", s.mnk_mode);
     s.mnk_mouse = json_bool(j, "mnk_mouse", s.mnk_mouse);
     s.input_backend = json_str(j, "input_backend", s.input_backend);
@@ -402,6 +436,11 @@ bool save_all(const wstring& dir, const Settings& s) {
     std::ostringstream json;
     json << "{\n";
     json << "  \"preset\": \"" << json_escape(s.preset) << "\",\n";
+    json << "  \"renderer\": \"" << json_escape(s.renderer) << "\",\n";
+    json << "  \"native_resolution_scale\": " << s.native_scale << ",\n";
+    json << "  \"native_msaa\": " << s.native_msaa << ",\n";
+    json << "  \"native_interpolate\": " << toml_bool(s.native_interpolate) << ",\n";
+    json << "  \"native_low_latency\": " << toml_bool(s.native_low_latency) << ",\n";
     json << "  \"input_mode\": \"" << json_escape(s.input_mode) << "\",\n";
     json << "  \"input_backend\": \"" << json_escape(s.input_backend) << "\",\n";
     json << "  \"guide_button\": " << toml_bool(s.guide_button) << ",\n";
@@ -432,10 +471,19 @@ bool save_all(const wstring& dir, const Settings& s) {
 
     std::ostringstream t;
     t << "# Сгенерировано лаунчером. F4 в игре перезапишет этот файл.\n";
-    t << "gpu_plugin = \"xenos\"\n";
-    t << "render_target_path_d3d12 = \"rov\"\n";
-    t << "game_data_root = \"game\"\n";
-    t << "occlusion_query_enable = true\n\n";
+    if (s.renderer == "native") {
+        t << "gpu_plugin = \"host\"\n";
+        t << "renderer = \"native\"\n";
+        t << "native_resolution_scale = " << s.native_scale << "\n";
+        t << "native_msaa = " << s.native_msaa << "\n";
+        t << "native_interpolate = " << toml_bool(s.native_interpolate) << "\n";
+        t << "native_frames_in_flight = " << (s.native_low_latency ? 1 : 2) << "\n";
+    } else {
+        t << "gpu_plugin = \"xenos\"\n";
+        t << "render_target_path_d3d12 = \"rov\"\n";
+        t << "occlusion_query_enable = true\n";
+    }
+    t << "game_data_root = \"game\"\n\n";
     t << "input_backend = " << toml_str(s.input_backend) << "\n";
     t << "guide_button = " << toml_bool(s.guide_button) << "\n";
     t << "mnk_mode = " << toml_bool(s.mnk_mode) << "\n";
@@ -512,7 +560,9 @@ const char* kPresentVals[] = {"bilinear", "cas", "fsr", "fsr2", "fsr3"};
 const char* kFxaaVals[] = {"none", "fxaa", "fxaa_extreme"};
 const char* kBackendVals[] = {"sdl", "xinput"};
 
-std::vector<HWND> g_gfx;
+std::vector<HWND> g_gfx;         // graphics tab, both renderers
+std::vector<HWND> g_gfx_xenos;   // graphics tab, Xenos only
+std::vector<HWND> g_gfx_native;  // graphics tab, native renderer only
 std::vector<HWND> g_ctl;
 std::vector<HWND> g_game;
 HWND g_about = nullptr;
@@ -537,8 +587,16 @@ void update_scale_hint() {
     SetWindowTextW(h, buf);
 }
 
+bool native_selected() { return combo_data(GetDlgItem(g_main, IDC_RENDERER)) == 0; }
+
 void show_tab(int idx) {
+    const bool native = native_selected();
     for (HWND h : g_gfx) ShowWindow(h, idx == 0 ? SW_SHOW : SW_HIDE);
+    for (HWND h : g_gfx_xenos) ShowWindow(h, idx == 0 && !native ? SW_SHOW : SW_HIDE);
+    for (HWND h : g_gfx_native) ShowWindow(h, idx == 0 && native ? SW_SHOW : SW_HIDE);
+    // The adapter list and the readback switch are D3D12 (Xenos) settings.
+    EnableWindow(GetDlgItem(g_main, IDC_ADAPTER), native ? FALSE : TRUE);
+    EnableWindow(GetDlgItem(g_main, IDC_READBACK), native ? FALSE : TRUE);
     for (HWND h : g_ctl) ShowWindow(h, idx == 1 ? SW_SHOW : SW_HIDE);
     if (g_about) ShowWindow(g_about, idx == 2 ? SW_SHOW : SW_HIDE);
     for (HWND h : g_game) ShowWindow(h, idx == 2 ? SW_SHOW : SW_HIDE);
@@ -624,6 +682,11 @@ void sync_input_ui() {
 
 void ui_from_settings(const Settings& s) {
     g_applying = true;
+    combo_sel_data(GetDlgItem(g_main, IDC_RENDERER), s.renderer == "xenos" ? 1 : 0);
+    combo_sel_data(GetDlgItem(g_main, IDC_NSCALE), (LPARAM)(s.native_scale * 100 + 0.5));
+    combo_sel_data(GetDlgItem(g_main, IDC_NMSAA), s.native_msaa);
+    CheckDlgButton(g_main, IDC_NINTERP, s.native_interpolate ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_main, IDC_NLATENCY, s.native_low_latency ? BST_CHECKED : BST_UNCHECKED);
     combo_sel_data(GetDlgItem(g_main, IDC_SCALE), s.resolution_scale);
     combo_sel_str(GetDlgItem(g_main, IDC_PRESENT), s.present_effect, kPresentVals, 5);
     combo_sel_str(GetDlgItem(g_main, IDC_FXAA), s.swap_post_effect, kFxaaVals, 3);
@@ -658,6 +721,11 @@ Settings collect() {
     if (g_capture_row >= 0) cancel_capture();
     Settings s = defaults();
     s.preset = current_preset();
+    s.renderer = native_selected() ? "native" : "xenos";
+    s.native_scale = (double)combo_data(GetDlgItem(g_main, IDC_NSCALE)) / 100.0;
+    s.native_msaa = (int)combo_data(GetDlgItem(g_main, IDC_NMSAA));
+    s.native_interpolate = IsDlgButtonChecked(g_main, IDC_NINTERP) == BST_CHECKED;
+    s.native_low_latency = IsDlgButtonChecked(g_main, IDC_NLATENCY) == BST_CHECKED;
     s.resolution_scale = (int)combo_data(GetDlgItem(g_main, IDC_SCALE));
     s.present_effect = combo_str(GetDlgItem(g_main, IDC_PRESENT), kPresentVals, 5);
     s.swap_post_effect = combo_str(GetDlgItem(g_main, IDC_FXAA), kFxaaVals, 3);
@@ -947,18 +1015,29 @@ bool launch_game(const Settings& s) {
 
     wstring game = dir + L"\\game";
     wstring log = dir + L"\\logs\\run.log";
+    wchar_t renderer_args[1024];
+    if (s.renderer == "native") {
+        swprintf_s(renderer_args,
+                   L"--gpu_plugin=host --renderer=native --native_resolution_scale=%.2f --native_msaa=%d "
+                   L"--native_frames_in_flight=%d %s",
+                   s.native_scale, s.native_msaa, s.native_low_latency ? 1 : 2,
+                   s.native_interpolate ? L"--native_interpolate" : L"--no-native_interpolate");
+    } else {
+        swprintf_s(renderer_args,
+                   L"--gpu_plugin=xenos --render_target_path_d3d12=rov --resolution_scale=%d "
+                   L"--present_effect=%S --swap_post_effect=%S --d3d12_adapter=%d %s",
+                   s.resolution_scale, s.present_effect.c_str(), s.swap_post_effect.c_str(), s.d3d12_adapter,
+                   s.d3d12_readback_resolve ? L"--d3d12_readback_resolve" : L"--no-d3d12_readback_resolve");
+    }
     wchar_t cmd[4096];
-    swprintf_s(
-        cmd,
-        L"\"%s\" --game_data_root=\"%s\" --gpu_plugin=xenos --render_target_path_d3d12=rov "
-        L"--resolution_scale=%d --present_effect=%S --swap_post_effect=%S --log_file=\"%s\" "
-        L"--log_level=info --input_backend=%S --user_language=%d --d3d12_adapter=%d %s %s %s %s",
-        exe.c_str(), game.c_str(), s.resolution_scale, s.present_effect.c_str(),
-        s.swap_post_effect.c_str(), log.c_str(), s.input_backend.c_str(), s.user_language,
-        s.d3d12_adapter, s.mnk_mode ? L"--mnk_mode" : L"--no-mnk_mode",
-        s.guide_button ? L"--guide_button" : L"--no-guide_button",
-        s.skip_boot_logos ? L"--skip_boot_logos" : L"--no-skip_boot_logos",
-        s.d3d12_readback_resolve ? L"--d3d12_readback_resolve" : L"--no-d3d12_readback_resolve");
+    swprintf_s(cmd,
+               L"\"%s\" --game_data_root=\"%s\" %s --log_file=\"%s\" --log_level=info --input_backend=%S "
+               L"--user_language=%d %s %s %s %s",
+               exe.c_str(), game.c_str(), renderer_args, log.c_str(), s.input_backend.c_str(), s.user_language,
+               s.mnk_mode ? L"--mnk_mode" : L"--no-mnk_mode",
+               s.guide_button ? L"--guide_button" : L"--no-guide_button",
+               s.skip_boot_logos ? L"--skip_boot_logos" : L"--no-skip_boot_logos",
+               s.fullscreen ? L"--fullscreen" : L"--no-fullscreen");
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -994,11 +1073,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Mk(L"STATIC", L"ReXGlue · лаунчер", 0, 16, 38, 400, 18, 0);
 
             Mk(L"BUTTON", L"Пресет графики", BS_GROUPBOX, 16, 62, 748, 118, 0);
-            Mk(L"BUTTON", L"Производительность  —  натив, меньше фризов (любой монитор)",
+            Mk(L"BUTTON", L"Производительность  —  720p без MSAA (встроенная графика, слабые ПК)",
                BS_AUTORADIOBUTTON | WS_GROUP, 28, 82, 720, 22, IDC_R_PERF);
-            Mk(L"BUTTON", L"Среднее  —  под монитор, CAS, без лишнего апскейла", BS_AUTORADIOBUTTON,
+            Mk(L"BUTTON", L"Среднее  —  720p/1080p, MSAA 2x", BS_AUTORADIOBUTTON,
                28, 104, 720, 22, IDC_R_MED);
-            Mk(L"BUTTON", L"Качество  —  под монитор (Full HD/2K: 2x, 4K: 3x)",
+            Mk(L"BUTTON", L"Качество  —  разрешение монитора, MSAA 4x",
                BS_AUTORADIOBUTTON, 28, 126, 720, 22, IDC_R_QUAL);
             Mk(L"BUTTON", L"Свои настройки  —  вкладки ниже", BS_AUTORADIOBUTTON, 28, 148, 720, 22,
                IDC_R_CUSTOM);
@@ -1012,24 +1091,62 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_gfx.push_back(h);
                 return h;
             };
+            auto gfxx = [&](HWND h) {
+                g_gfx_xenos.push_back(h);
+                return h;
+            };
+            auto gfxn = [&](HWND h) {
+                g_gfx_native.push_back(h);
+                return h;
+            };
             auto ctl = [&](HWND h) {
                 g_ctl.push_back(h);
                 return h;
             };
 
-            gfx(Mk(L"STATIC", L"Внутреннее разрешение", 0, 28, 226, 240, 20, 0));
-            HWND scale = gfx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 222, 300, 220,
+            gfx(Mk(L"STATIC", L"Рендерер", 0, 28, 226, 240, 20, 0));
+            HWND renderer = gfx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 222, 468, 200,
+                                   IDC_RENDERER));
+            combo_add(renderer, L"Свой Vulkan (рекомендуется)", 0);
+            combo_add(renderer, L"Xenos — эмуляция GPU Xbox 360 (D3D12)", 1);
+
+            gfxn(Mk(L"STATIC", L"Внутреннее разрешение", 0, 28, 258, 240, 20, 0));
+            HWND nscale = gfxn(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 254, 360, 220,
+                                  IDC_NSCALE));
+            combo_add(nscale, L"Как у окна / монитора", 0);
+            combo_add(nscale, L"720p  (1280×720)", 100);
+            combo_add(nscale, L"1080p (1920×1080)", 150);
+            combo_add(nscale, L"1440p (2560×1440)", 200);
+            combo_add(nscale, L"4K    (3840×2160)", 300);
+            gfxn(Mk(L"STATIC", L"Сглаживание (MSAA)", 0, 28, 290, 240, 20, 0));
+            HWND nmsaa = gfxn(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 286, 360, 200,
+                                 IDC_NMSAA));
+            combo_add(nmsaa, L"Выключено", 1);
+            combo_add(nmsaa, L"2x", 2);
+            combo_add(nmsaa, L"4x", 4);
+            gfxn(Mk(L"BUTTON", L"60 FPS там, где игра идёт в 30 (интерполяция кадров, эксперимент)",
+                    BS_AUTOCHECKBOX, 28, 322, 720, 22, IDC_NINTERP));
+            gfxn(Mk(L"BUTTON", L"Низкая задержка (видеокарта рисует один кадр за раз, чуть медленнее)",
+                    BS_AUTOCHECKBOX, 28, 348, 720, 22, IDC_NLATENCY));
+            gfxn(Mk(L"STATIC",
+                    L"Свой рендерер рисует вызовы Direct3D самой игры через Vulkan: шейдеры переведены "
+                    L"заранее, без эмуляции EDRAM, работает и на встроенной графике. Нужен Vulkan 1.2. "
+                    L"Если что-то рисуется не так, переключи на Xenos.",
+                    0, 28, 478, 720, 66, IDC_NATIVE_NOTE));
+
+            gfxx(Mk(L"STATIC", L"Внутреннее разрешение", 0, 28, 258, 240, 20, 0));
+            HWND scale = gfxx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 254, 300, 220,
                                 IDC_SCALE));
             combo_add(scale, L"1x  1280×512     Full HD, максимум FPS", 1);
             combo_add(scale, L"2x  2560×1024    1440p и Full HD (резче)", 2);
             combo_add(scale, L"3x  3840×1536    4K", 3);
             combo_add(scale, L"4x  5120×2048    очень тяжело", 4);
             combo_add(scale, L"5x  6400×2560    экстремально", 5);
-            gfx(Mk(L"BUTTON", L"По монитору", 0, 588, 222, 160, 26, IDC_SCALE_FIT));
-            gfx(Mk(L"STATIC", L"", 0, 28, 250, 720, 18, IDC_SCALE_HINT));
+            gfxx(Mk(L"BUTTON", L"По монитору", 0, 588, 254, 160, 26, IDC_SCALE_FIT));
+            gfxx(Mk(L"STATIC", L"", 0, 28, 282, 720, 18, IDC_SCALE_HINT));
 
-            gfx(Mk(L"STATIC", L"Фильтр вывода на экран", 0, 28, 276, 240, 20, 0));
-            HWND present = gfx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 272, 360, 200,
+            gfxx(Mk(L"STATIC", L"Фильтр вывода на экран", 0, 28, 308, 240, 20, 0));
+            HWND present = gfxx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 304, 360, 200,
                                   IDC_PRESENT));
             combo_add(present, L"Билинейный", 0);
             combo_add(present, L"CAS (резкость)", 1);
@@ -1037,16 +1154,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             combo_add(present, L"FSR 2", 3);
             combo_add(present, L"FSR 3", 4);
 
-            gfx(Mk(L"STATIC", L"Сглаживание кадра (FXAA)", 0, 28, 308, 240, 20, 0));
+            gfxx(Mk(L"STATIC", L"Сглаживание кадра (FXAA)", 0, 28, 340, 240, 20, 0));
             HWND fxaa =
-                gfx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 304, 360, 200, IDC_FXAA));
+                gfxx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 336, 360, 200, IDC_FXAA));
             combo_add(fxaa, L"Нет", 0);
             combo_add(fxaa, L"FXAA", 1);
             combo_add(fxaa, L"FXAA Extreme", 2);
 
-            gfx(Mk(L"STATIC", L"Анизотропная фильтрация", 0, 28, 340, 240, 20, 0));
+            gfxx(Mk(L"STATIC", L"Анизотропная фильтрация", 0, 28, 372, 240, 20, 0));
             HWND aniso =
-                gfx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 336, 360, 200, IDC_ANISO));
+                gfxx(Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 368, 360, 200, IDC_ANISO));
             combo_add(aniso, L"Как в игре", -1);
             combo_add(aniso, L"Выкл.", 0);
             combo_add(aniso, L"2x", 2);
@@ -1054,26 +1171,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             combo_add(aniso, L"8x", 4);
             combo_add(aniso, L"16x", 5);
 
-            gfx(Mk(L"STATIC", L"Потоки компиляции PSO", 0, 28, 372, 240, 20, 0));
-            HWND thr = gfx(
-                Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 368, 360, 200, IDC_THREADS));
+            gfxx(Mk(L"STATIC", L"Потоки компиляции PSO", 0, 28, 404, 240, 20, 0));
+            HWND thr = gfxx(
+                Mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 400, 360, 200, IDC_THREADS));
             combo_add(thr, L"Авто (−1)", -1);
             combo_add(thr, L"4", 4);
             combo_add(thr, L"8", 8);
             combo_add(thr, L"16", 16);
 
-            gfx(Mk(L"BUTTON", L"Полный экран", BS_AUTOCHECKBOX, 28, 408, 300, 22, IDC_FULLSCREEN));
-            gfx(Mk(L"BUTTON", L"Вертикальная синхронизация (VSync)", BS_AUTOCHECKBOX, 28, 434, 400, 22,
+            gfx(Mk(L"BUTTON", L"Полный экран", BS_AUTOCHECKBOX, 28, 440, 300, 22, IDC_FULLSCREEN));
+            gfxx(Mk(L"BUTTON", L"Вертикальная синхронизация (VSync)", BS_AUTOCHECKBOX, 28, 466, 400, 22,
                    IDC_VSYNC));
-            gfx(Mk(L"BUTTON", L"Дизеринг (меньше полос на градиентах)", BS_AUTOCHECKBOX, 28, 460, 420,
+            gfxx(Mk(L"BUTTON", L"Дизеринг (меньше полос на градиентах)", BS_AUTOCHECKBOX, 28, 492, 420,
                    22, IDC_DITHER));
-            gfx(Mk(L"BUTTON", L"Асинхронная компиляция шейдеров", BS_AUTOCHECKBOX, 28, 486, 400, 22,
+            gfxx(Mk(L"BUTTON", L"Асинхронная компиляция шейдеров", BS_AUTOCHECKBOX, 28, 518, 400, 22,
                    IDC_ASYNC));
-            gfx(Mk(L"STATIC",
+            gfxx(Mk(L"STATIC",
                    L"Игра рендерит 1280×512×N, потом растягивается на монитор. Full HD: 1x или 2x. "
                    L"1440p: 2x. 4K: 3x. 4x+ очень тяжело (ещё и 4xMSAA). ROV для NVIDIA всегда. "
                    L"FXAA мылит — лучше CAS или «Нет».",
-                   0, 28, 514, 720, 48, IDC_GFX_NOTE));
+                   0, 28, 548, 720, 48, IDC_GFX_NOTE));
 
             ctl(Mk(L"BUTTON", L"Клавиатура и мышь", BS_AUTORADIOBUTTON | WS_GROUP, 28, 226, 240, 22,
                    IDC_DEV_KB));
@@ -1116,10 +1233,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             g_about = Mk(
                 L"STATIC",
-                L"Порт на PC через ReXGlue (Xenos).\r\n"
-                L"• Сохранения: Документы\\broken_bond\\\r\n"
-                L"• F3 — оверлей SDK. F4 — настройки (не жать Save to config).\r\n"
-                L"• ` — консоль. Первый бой компилирует шейдеры.\r\n"
+                L"Порт на PC через ReXGlue. Основной рендерер — свой Vulkan, запасной — Xenos.\r\n"
+                L"• Сохранения: Документы\\broken_bond\\. Лог: logs\\run.log\r\n"
+                L"• F9 — записать кадр в logs (для отчёта об ошибке рисования).\r\n"
+                L"• Xenos: F3 — оверлей SDK, F4 — настройки (не жать Save to config).\r\n"
                 L"• JP/EN озвучка должна проходить катсцены.",
                 0, 28, 226, 720, 88, IDC_ABOUT);
 
@@ -1146,8 +1263,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     L"d3d12_readback_resolve (эксперимент против мерцания; ROV и так включён)",
                     BS_AUTOCHECKBOX, 28, 416, 720, 22, IDC_READBACK));
 
-            Mk(L"BUTTON", L"Сохранить", 0, 16, 575, 140, 32, IDC_SAVE);
-            Mk(L"BUTTON", L"Сохранить и запустить", BS_DEFPUSHBUTTON, 560, 575, 204, 32, IDC_PLAY);
+            Mk(L"BUTTON", L"Сохранить", 0, 16, 615, 140, 32, IDC_SAVE);
+            Mk(L"BUTTON", L"Сохранить и запустить", BS_DEFPUSHBUTTON, 560, 615, 204, 32, IDC_PLAY);
 
             ui_from_settings(load_settings(exe_dir()));
             update_scale_hint();
@@ -1182,11 +1299,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int code = HIWORD(wp);
             if (code == CBN_SELCHANGE &&
                 (id == IDC_SCALE || id == IDC_PRESENT || id == IDC_FXAA || id == IDC_ANISO ||
-                 id == IDC_THREADS)) {
+                 id == IDC_THREADS || id == IDC_NSCALE || id == IDC_NMSAA)) {
                 mark_custom();
             }
+            if (code == CBN_SELCHANGE && id == IDC_RENDERER) show_tab(TabCtrl_GetCurSel(g_tabs));
             if (code == BN_CLICKED) {
-                if (id == IDC_FULLSCREEN || id == IDC_VSYNC || id == IDC_DITHER || id == IDC_ASYNC) {
+                if (id == IDC_FULLSCREEN || id == IDC_VSYNC || id == IDC_DITHER || id == IDC_ASYNC ||
+                    id == IDC_NINTERP || id == IDC_NLATENCY) {
                     mark_custom();
                 }
                 if (id == IDC_R_PERF) apply_named_preset("performance");
@@ -1194,6 +1313,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (id == IDC_R_QUAL) apply_named_preset("quality");
                 if (id == IDC_SCALE_FIT) {
                     combo_sel_data(GetDlgItem(g_main, IDC_SCALE), preset_resolution_scale("quality"));
+                    combo_sel_data(GetDlgItem(g_main, IDC_NSCALE), 0);
                     mark_custom();
                 }
                 if (id == IDC_DEV_KB || id == IDC_DEV_PAD || id == IDC_DEV_BOTH) sync_input_ui();
@@ -1260,7 +1380,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r{0, 0, S(796), S(656)};
+    RECT r{0, 0, S(796), S(696)};
     AdjustWindowRect(&r, style, FALSE);
     HWND hwnd =
         CreateWindowW(L"BrokenBondLauncher", L"Naruto: The Broken Bond", style,

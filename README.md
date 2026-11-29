@@ -6,8 +6,10 @@ with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk).
 ReXGlue converts the Xbox 360 PowerPC XEX into portable C++ that runs natively:
 no emulation of the CPU, no JIT at runtime. On top of that this repository has
 its own **native Vulkan renderer**, which draws the game from its own Direct3D
-calls instead of emulating the Xenos GPU. The same renderer runs on Windows,
-on Android phones and, through WebGPU, in a browser.
+calls instead of emulating the Xenos GPU. It is the port's main renderer: the
+launcher starts it by default, and the same renderer runs on Windows, on
+Android phones and, through WebGPU, in a browser. ReXGlue's Xenos GPU
+emulation stays in the build as a fallback.
 
 This is an unofficial fan project. You must own the original game and supply
 your own extracted Xbox 360 files. Game assets are **not** included.
@@ -16,8 +18,8 @@ your own extracted Xbox 360 files. Game assets are **not** included.
 
 | Platform | Renderer | State |
 |----------|----------|-------|
-| Windows x64 | Xenos (ReXGlue GPU emulation, D3D12 or Vulkan) | Playable: menus, story, fights |
-| Windows x64 | Native Vulkan (this repo) | Playable: menus, story, fights, cutscenes |
+| Windows x64 | **Native Vulkan (main)** | Playable: menus, story, fights, cutscenes |
+| Windows x64 | Xenos (ReXGlue GPU emulation, D3D12; fallback) | Playable: menus, story, fights |
 | Android arm64 (Snapdragon) | Native Vulkan, Turnip driver | Fights run at 40-57 FPS on a Snapdragon 778G; known artifacts below |
 | Browser (WebAssembly 64, WebGPU) | Native renderer over WebGPU | Title, menus, story and VS fights in Chrome; first visits wait for pipelines to compile |
 
@@ -39,7 +41,7 @@ renderer's design and history in [`docs/HOST_RENDERER.md`](docs/HOST_RENDERER.md
 
 ## The native Vulkan renderer
 
-ReXGlue's default GPU path (the Xenos plugin, from Xenia) emulates the Xbox 360
+ReXGlue's own GPU path (the Xenos plugin, from Xenia) emulates the Xbox 360
 GPU: it reads the command stream the game builds, translates each shader the
 first time it is seen and emulates the 10 MB EDRAM render targets. That is
 accurate, but heavy, and it needs fragment shader interlock (ROV / FSI) for
@@ -79,12 +81,16 @@ What that gives:
   frame's draw list and picture to `logs/`; draws can be tinted or skipped by
   shader or vertex count.
 
-The Xenos path stays the default (`--renderer=xenos`) and is untouched; the
-native renderer is chosen with flags.
+The native renderer is the path to play on. Xenos is kept unchanged as a
+fallback for anything the native renderer still draws wrong. The executable's
+own defaults still pick Xenos, so without the launcher pass
+`--gpu_plugin=host --renderer=native` (below).
 
 ## Running on Windows
 
-Native Vulkan renderer (the build in `out\build\win-amd64-vulkan`, see below):
+The simplest way is `Launcher.exe` (see [Windows launcher](#windows-launcher)):
+it starts the native renderer with the chosen settings. From a terminal, the
+native Vulkan renderer (the build in `out\build\win-amd64-vulkan`, see below):
 
 ```powershell
 .\out\build\win-amd64-vulkan\broken_bond.exe `
@@ -111,7 +117,7 @@ The phone-oriented options (`--native_record_thread`, `--native_watch_memory`,
 they cut the game thread's CPU time on a phone but do not make a desktop GPU
 faster, and the first two can add frame-time jitter there.
 
-Xenos GPU emulation instead:
+Xenos GPU emulation instead (fallback):
 
 ```powershell
 .\out\build\win-amd64-relwithdebinfo\broken_bond.exe `
@@ -262,20 +268,35 @@ Design:
 └── setup.ps1                      # Clone SDK and dependencies, apply patches
 ```
 
-## Optional Windows launcher
+## Windows launcher
 
-`tools/` contains a small Windows launcher (`launcher_win.cpp`) that writes
-`broken_bond.toml` and starts the exe with the required flags for the Xenos
-path (`cd tools` then `build_launcher.bat`). Put `Launcher.exe` next to
-`broken_bond.exe`, the ReXGlue runtime DLLs and a `game\` folder, then run
-`Start.bat` / `Запуск.bat`.
+`tools/launcher_win.cpp` is a small Win32 launcher (`cd tools`, then
+`build_launcher.bat`; needs Visual Studio). Put `Launcher.exe` next to
+`broken_bond.exe`, the ReXGlue runtime and GPU plugin DLLs and a `game\`
+folder, then run it (or `Start.bat` / `Запуск.bat`).
+
+- **Renderer:** the native Vulkan renderer by default; Xenos (D3D12) can be
+  picked instead, and the Graphics tab then shows the Xenos settings
+  (resolution multiplier, CAS / FSR, FXAA, anisotropy, PSO threads, VSync).
+- **Native settings:** internal resolution (window, 720p, 1080p, 1440p, 4K),
+  MSAA off / 2x / 4x, 60 FPS interpolation (experimental), low latency (one
+  frame in flight), fullscreen.
+- **Presets:** Performance (720p, no MSAA, for integrated graphics), Medium
+  (720p or 1080p, MSAA 2x), Quality (the monitor's resolution, MSAA 4x).
+- **Controls:** keyboard, gamepad or both, SDL or XInput, and rebindable keys.
+- **Game:** language, skipping the boot logos.
+
+It saves `launcher.json` and `broken_bond.toml` next to itself and writes the
+session log to `logs\run.log`. `F9` in-game records a frame to `logs\` for a
+rendering bug report.
 
 ## How to ship a build
 
-This repo is source-only. A playable Windows folder is `broken_bond.exe`, the
-ReXGlue runtime and GPU plugin DLLs the build placed next to it
-(`rexruntime*.dll`, `rexgpu-*.dll`), optionally the launcher, and the player's
-own `game\` folder. **Do not upload** `game\`, ISOs, XEX files or copyrighted
+This repo is source-only. A playable Windows folder is `broken_bond.exe` from
+`out\build\win-amd64-vulkan`, the DLLs the build placed next to it
+(`rexruntime*.dll`, `rexgpu-host*.dll` for the native renderer,
+`rexgpu-xenos*.dll` for the fallback, `TracyClient*.dll`), `Launcher.exe` with
+`Start.bat`, and the player's own `game\` folder. **Do not upload** `game\`, ISOs, XEX files or copyrighted
 assets, and do not commit `out\`, `logs\` or `generated\default\`.
 
 ## Customizing the port
