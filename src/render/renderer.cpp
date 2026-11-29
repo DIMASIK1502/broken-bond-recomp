@@ -403,9 +403,18 @@ struct PerformanceHint {
 };
 #endif
 
-#if defined(__ANDROID__)
-// Frames the game activity asked to dump (its volume-down key).
+#if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
+// Frames the game activity asked to dump (its volume-down key; in the
+// browser, broken_bond_web_request_dump).
 std::atomic<uint32_t> g_dump_requests{0};
+#endif
+#if defined(__EMSCRIPTEN__)
+// The browser's last frame dump, read by the page, and draws it hides by
+// shader key prefix (set from the page, to find which pass draws what).
+std::string g_web_dump;
+std::mutex g_web_skip_lock;
+std::string g_web_skip;
+const uint8_t* g_web_base = nullptr;  // guest memory, for broken_bond_web_guest
 #endif
 
 #if defined(__ANDROID__) && defined(__aarch64__)
@@ -1399,6 +1408,231 @@ plume::RenderTextureAddressMode AddressMode(uint32_t clamp) {
   }
 }
 
+#if defined(__EMSCRIPTEN__)
+// The shader cache's webSample2D picks one of 32 textures and one of 16
+// samplers with nested ifs: 544 textureSampleLevel calls, 500 KB of WGSL in
+// every pixel shader. The browser spends seconds compiling each pipeline, and
+// the draws stay skipped (black) until it is done. Every call samples mip 0,
+// so this replacement loads texels and does the addressing and the bilinear
+// filter itself with textureLoad. samplerIndex is SamplerFor's key: clamp X in
+// bits 0-2, clamp Y in 3-5, mag filter in 9-10. Border is opaque black, the
+// sampler default the heap used.
+// The same for webSample1D, which Broken Bond's vertex shaders use (216 of
+// them in the cache, ~180 KB of nested ifs each: 16 textures times 16
+// samplers). Since the sampler descriptor carries SamplerFor's key and not a
+// heap index (see CompactWebSample2D), the original function matched no
+// sampler and returned zero. One textureSampleLevel through the heap's
+// linear, repeating sampler; addressing and point filtering are done on the
+// coordinate. Without that sampler, texels are loaded and filtered by hand.
+void CompactWebSample1D(std::string& wgsl) {
+  const size_t begin = wgsl.find("fn webSample1D(");
+  if (begin == std::string::npos) return;
+  const size_t close = wgsl.find("\n}\n", begin);
+  if (close == std::string::npos) return;
+  const size_t end = close + 3;
+  for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+    if (wgsl.find(fmt::format("var g_WebT1D_{}_:", i)) == std::string::npos) return;
+  }
+  const bool hardware = wgsl.find("var g_WebS_0_:") != std::string::npos;
+  std::string code = "fn webDims1D(t: u32) -> i32 {\n  switch t {\n";
+  for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+    code += fmt::format("    case {0}u: {{ return i32(textureDimensions(g_WebT1D_{0}_, 0i)); }}\n", i);
+  }
+  code += "    default: { return 1i; }\n  }\n}\n\n";
+  if (hardware) {
+    code += "fn webSampleU1D(t: u32, u: f32) -> vec4<f32> {\n  switch t {\n";
+    for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+      code += fmt::format("    case {0}u: {{ return textureSampleLevel(g_WebT1D_{0}_, g_WebS_0_, u, 0f); }}\n", i);
+    }
+  } else {
+    code += "fn webTexel1D(t: u32, x: i32) -> vec4<f32> {\n  switch t {\n";
+    for (uint32_t i = 0; i < gfx::kWebTexture1DCount; ++i) {
+      code += fmt::format("    case {0}u: {{ return textureLoad(g_WebT1D_{0}_, x, 0i); }}\n", i);
+    }
+  }
+  code += "    default: { return vec4<f32>(0f, 0f, 0f, 0f); }\n  }\n}\n\n";
+  code += R"WGSL(fn webAxis1D(u: f32, n: f32, mode: u32, nearest: bool) -> f32 {
+  var v = u;
+  if (nearest) {
+    v = (floor(v * n) + 0.5f) / n;
+  }
+  let h = 0.5f / n;
+  switch mode {
+    case 0u: { return v; }
+    case 1u: {
+      let t = fract(v * 0.5f) * 2f;
+      return clamp(select(t, 2f - t, t > 1f), h, 1f - h);
+    }
+    case 2u, 4u: { return clamp(v, h, 1f - h); }
+    case 3u, 5u: { return clamp(abs(v), h, 1f - h); }
+    default: {
+      if (v < 0f || v > 1f) {
+        return -1e30f;
+      }
+      return clamp(v, h, 1f - h);
+    }
+  }
+}
+
+fn webSample1D(textureIndex: ptr<function, u32>, samplerIndex: ptr<function, u32>, texCoord: ptr<function, f32>, offset: ptr<function, f32>) -> vec4<f32> {
+  let t = *textureIndex;
+  let s = *samplerIndex;
+  let n = webDims1D(t);
+  let size = f32(n);
+  let nearest = ((s >> 9u) & 3u) == 0u;
+  let x = webAxis1D(*texCoord + *offset / size, size, s & 7u, nearest);
+  if (x < -1e29f) {
+    return vec4<f32>(0f, 0f, 0f, 1f);
+  }
+)WGSL";
+  if (hardware) {
+    code += "  return webSampleU1D(t, x);\n}\n";
+  } else {
+    code += R"WGSL(  let p = x * size - 0.5f;
+  let i = i32(floor(p));
+  let f = p - floor(p);
+  let a = webTexel1D(t, clamp(i, 0i, n - 1i));
+  let b = webTexel1D(t, clamp(i + 1i, 0i, n - 1i));
+  return mix(a, b, f);
+}
+)WGSL";
+  }
+  wgsl.replace(begin, end - begin, code);
+}
+
+void CompactWebSample2D(std::string& wgsl) {
+  const size_t begin = wgsl.find("fn webSample2D(");
+  if (begin == std::string::npos) return;
+  const size_t close = wgsl.find("\n}\n", begin);
+  if (close == std::string::npos) return;
+  const size_t end = close + 3;
+  for (uint32_t i = 0; i < gfx::kWebTexture2DCount; ++i) {
+    if (wgsl.find(fmt::format("var g_WebT2D_{}_:", i)) == std::string::npos) return;
+  }
+  std::string dims = "fn webDims2D(t: u32) -> vec2<i32> {\n  switch t {\n";
+  for (uint32_t i = 0; i < gfx::kWebTexture2DCount; ++i) {
+    dims += fmt::format("    case {}u: {{ return vec2<i32>(textureDimensions(g_WebT2D_{}_, 0i)); }}\n", i, i);
+  }
+  dims += "    default: { return vec2<i32>(1i, 1i); }\n  }\n}\n\n";
+  // The hardware filter: one textureSampleLevel per sample through the
+  // linear, repeating sampler every slot of the heap holds. Clamping, mirrors,
+  // the border and point filtering are done on the coordinate. Loading the
+  // four texels and filtering them by hand cost the GPU four loads and the
+  // addressing for every sample, which held a 2560-wide canvas below 60.
+  const size_t sampler_at = wgsl.find("var g_WebS_0_:");
+  if (sampler_at != std::string::npos) {
+    std::string pick = "fn webSampleUV(t: u32, uv: vec2<f32>) -> vec4<f32> {\n  switch t {\n";
+    for (uint32_t i = 0; i < gfx::kWebTexture2DCount; ++i) {
+      pick += fmt::format("    case {0}u: {{ return textureSampleLevel(g_WebT2D_{0}_, g_WebS_0_, uv, 0f); }}\n", i);
+    }
+    pick += "    default: { return vec4<f32>(0f, 0f, 0f, 0f); }\n  }\n}\n\n";
+    const char* sample = R"WGSL(fn webAxis(u: f32, n: f32, mode: u32, nearest: bool) -> f32 {
+  var v = u;
+  if (nearest) {
+    v = (floor(v * n) + 0.5f) / n;
+  }
+  let h = 0.5f / n;
+  switch mode {
+    case 0u: { return v; }
+    case 1u: {
+      let t = fract(v * 0.5f) * 2f;
+      return clamp(select(t, 2f - t, t > 1f), h, 1f - h);
+    }
+    case 2u, 4u: { return clamp(v, h, 1f - h); }
+    case 3u, 5u: { return clamp(abs(v), h, 1f - h); }
+    default: {
+      if (v < 0f || v > 1f) {
+        return -1e30f;
+      }
+      return clamp(v, h, 1f - h);
+    }
+  }
+}
+
+fn webSample2D(textureIndex: ptr<function, u32>, samplerIndex: ptr<function, u32>, texCoord: ptr<function, vec2<f32>>, offset: ptr<function, vec2<f32>>) -> vec4<f32> {
+  let t = *textureIndex;
+  let s = *samplerIndex;
+  let size = vec2<f32>(webDims2D(t));
+  let uv = *texCoord + *offset / size;
+  let nearest = ((s >> 9u) & 3u) == 0u;
+  let x = webAxis(uv.x, size.x, s & 7u, nearest);
+  let y = webAxis(uv.y, size.y, (s >> 3u) & 7u, nearest);
+  if (x < -1e29f || y < -1e29f) {
+    return vec4<f32>(0f, 0f, 0f, 1f);
+  }
+  return webSampleUV(t, vec2<f32>(x, y));
+}
+)WGSL";
+    wgsl.replace(begin, end - begin, dims + pick + sample);
+    return;
+  }
+  // Two 32-way branches per sample: the size, then all four texels of the
+  // bilinear footprint in one go. A branch per texel (five per sample) cost
+  // 3-4 ms of GPU a frame on an integrated GPU; inlining the addressing into
+  // every case instead made each pipeline take ~13 s to compile.
+  std::string texel = "fn webTexel2D(t: u32, c: vec2<i32>) -> vec4<f32> {\n  switch t {\n";
+  std::string quad = "fn webQuad2D(t: u32, c0: vec2<i32>, c1: vec2<i32>) -> mat4x4<f32> {\n  switch t {\n";
+  for (uint32_t i = 0; i < gfx::kWebTexture2DCount; ++i) {
+    texel += fmt::format("    case {}u: {{ return textureLoad(g_WebT2D_{}_, c, 0i); }}\n", i, i);
+    quad += fmt::format(
+        "    case {0}u: {{ return mat4x4<f32>(textureLoad(g_WebT2D_{0}_, c0, 0i), "
+        "textureLoad(g_WebT2D_{0}_, vec2<i32>(c1.x, c0.y), 0i), "
+        "textureLoad(g_WebT2D_{0}_, vec2<i32>(c0.x, c1.y), 0i), textureLoad(g_WebT2D_{0}_, c1, 0i)); }}\n",
+        i);
+  }
+  texel += "    default: { return vec4<f32>(0f, 0f, 0f, 0f); }\n  }\n}\n\n";
+  quad += "    default: { return mat4x4<f32>(); }\n  }\n}\n\n";
+  const char* sample = R"WGSL(fn webAddress(i: i32, n: i32, mode: u32) -> i32 {
+  switch mode {
+    case 0u: { return ((i % n) + n) % n; }
+    case 1u: {
+      let m = ((i % (2i * n)) + 2i * n) % (2i * n);
+      return select(2i * n - 1i - m, m, m < n);
+    }
+    case 2u, 4u: { return clamp(i, 0i, n - 1i); }
+    case 3u, 5u: { return clamp(select(i, -i - 1i, i < 0i), 0i, n - 1i); }
+    default: { return select(i, -1i, i < 0i || i >= n); }
+  }
+}
+
+fn webSample2D(textureIndex: ptr<function, u32>, samplerIndex: ptr<function, u32>, texCoord: ptr<function, vec2<f32>>, offset: ptr<function, vec2<f32>>) -> vec4<f32> {
+  let t = *textureIndex;
+  let s = *samplerIndex;
+  let mu = s & 7u;
+  let mv = (s >> 3u) & 7u;
+  let n = webDims2D(t);
+  let size = vec2<f32>(n);
+  let uv = *texCoord + *offset / size;
+  let border = vec4<f32>(0f, 0f, 0f, 1f);
+  if (((s >> 9u) & 3u) == 0u) {
+    let p = vec2<i32>(floor(uv * size));
+    let x = webAddress(p.x, n.x, mu);
+    let y = webAddress(p.y, n.y, mv);
+    if (x < 0i || y < 0i) {
+      return border;
+    }
+    return webTexel2D(t, vec2<i32>(x, y));
+  }
+  let p = uv * size - vec2<f32>(0.5f, 0.5f);
+  let base = floor(p);
+  let f = p - base;
+  let i = vec2<i32>(base);
+  let x0 = webAddress(i.x, n.x, mu);
+  let x1 = webAddress(i.x + 1i, n.x, mu);
+  let y0 = webAddress(i.y, n.y, mv);
+  let y1 = webAddress(i.y + 1i, n.y, mv);
+  let q = webQuad2D(t, vec2<i32>(max(x0, 0i), max(y0, 0i)), vec2<i32>(max(x1, 0i), max(y1, 0i)));
+  let a = select(q[0], border, x0 < 0i || y0 < 0i);
+  let b = select(q[1], border, x1 < 0i || y0 < 0i);
+  let c = select(q[2], border, x0 < 0i || y1 < 0i);
+  let d = select(q[3], border, x1 < 0i || y1 < 0i);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+)WGSL";
+  wgsl.replace(begin, end - begin, dims + texel + quad + sample);
+}
+#endif
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1632,9 +1866,29 @@ fn VSMain(@builtin(vertex_index) id: u32) -> VsOut {
   out.uv = vec2f(xy.x * 0.5, 1.0 - xy.y * 0.5);
   return out;
 }
+fn tap(x: f32, y: f32) -> vec4f {
+  return textureSampleLevel(src, src_sampler, vec2f(x, y), 0.0);
+}
+// Catmull-Rom from nine bilinear taps. The 720p picture stretched to a large
+// window with plain bilinear came out soft; at 1:1 this returns the texels.
 @fragment
 fn PSMain(in: VsOut) -> @location(0) vec4f {
-  return textureSampleLevel(src, src_sampler, in.uv, 0.0);
+  let size = vec2f(textureDimensions(src));
+  let p = in.uv * size;
+  let t1 = floor(p - 0.5) + 0.5;
+  let f = p - t1;
+  let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  let w3 = f * f * (-0.5 + 0.5 * f);
+  let w12 = w1 + w2;
+  let a = (t1 - 1.0) / size;
+  let b = (t1 + w2 / w12) / size;
+  let c = (t1 + 2.0) / size;
+  var color = (tap(a.x, a.y) * w0.x + tap(b.x, a.y) * w12.x + tap(c.x, a.y) * w3.x) * w0.y;
+  color += (tap(a.x, b.y) * w0.x + tap(b.x, b.y) * w12.x + tap(c.x, b.y) * w3.x) * w12.y;
+  color += (tap(a.x, c.y) * w0.x + tap(b.x, c.y) * w12.x + tap(c.x, c.y) * w3.x) * w3.y;
+  return clamp(color, vec4f(0.0), vec4f(1.0));
 }
 )WGSL";
     const size_t bytes = std::char_traits<char>::length(wgsl);
@@ -2005,6 +2259,180 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
     plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
   };
   std::array<std::vector<Bound>, 6> bound;
+#if defined(__EMSCRIPTEN__)
+  // Copy-on-write for the texture heap set. A recorded command list keeps
+  // only a pointer to its descriptor set, and the heap's writes reach the
+  // device ahead of the list's replay, so every draw of a frame used to see
+  // the heap as it was at the end of the frame. Busy scenes reuse heap slots
+  // mid-frame (more than 31 textures), and the earlier draws then sampled
+  // the newer texture or the white default: white boxes, crates and limbs.
+  // A write to a slot a draw of this frame already used now moves sets[0]
+  // to a fresh copy; the old set keeps what those draws need.
+  struct SpareSet {
+    std::unique_ptr<plume::RenderDescriptorSet> set;
+    uint64_t retired = UINT64_MAX;  // presents when it last left sets[0]
+  };
+  std::vector<SpareSet> set0_spares;
+  std::vector<uint64_t> heap_used;  // presents + 1 when a draw last used it
+  plume::RenderDescriptorRange set0_ranges[2];
+  uint32_t set0_copies = 0;
+
+  // Game draws get a descriptor set of their own textures, from a pool keyed
+  // by them: texture j of a draw sits in binding j + 1 (its fetch slot), so
+  // the same draw next frame names the same set and its bind group is made
+  // once. A shared 32-slot set rewritten as ~190 textures a frame passed
+  // through it made a new bind group for nearly every draw, ~9000 a second;
+  // the browser frees those only when JavaScript collects them, and in a long
+  // fight D3D12 ran out of descriptor heap: the device was lost, the screen
+  // went black. sets[0] stays for the passes that read pinned slots.
+  uint32_t web_binding = 0;  // fetch slot + 1 while a draw binds its textures
+  std::array<Texture*, kTexture2DCount> draw_tex2d{};
+  struct PooledSet {
+    std::vector<const void*> key;
+    std::unique_ptr<plume::RenderDescriptorSet> set;
+    uint64_t used = 0;
+  };
+  std::unordered_map<uint64_t, std::vector<PooledSet>> set_pool;
+  size_t set_pool_count = 0;
+  uint64_t set_pool_made = 0;
+  std::vector<std::pair<uint64_t, std::unique_ptr<plume::RenderDescriptorSet>>> set_pool_retired;
+  std::vector<const void*> pool_key;
+
+  // The previous draw's textures and set: neighbouring draws mostly sample
+  // the same ones, and then the key, its hash and the pool lookup are skipped.
+  std::array<Texture*, kTexture2DCount> last_tex2d{};
+  std::array<uint32_t, DESCRIPTOR_SLOT_COUNT> last_tex1d{};
+  plume::RenderDescriptorSet* last_pooled = nullptr;
+  uint64_t last_pooled_present = UINT64_MAX;
+
+  plume::RenderDescriptorSet* PooledSet0(const uint32_t* indices) {
+    const uint32_t* tex1d = indices + DESCRIPTOR_KIND_TEXTURE1D * DESCRIPTOR_SLOT_COUNT;
+    if (last_pooled != nullptr && last_pooled_present == presents && draw_tex2d == last_tex2d &&
+        std::memcmp(tex1d, last_tex1d.data(), sizeof(uint32_t) * DESCRIPTOR_SLOT_COUNT) == 0) {
+      return last_pooled;
+    }
+    last_tex2d = draw_tex2d;
+    std::memcpy(last_tex1d.data(), tex1d, sizeof(uint32_t) * DESCRIPTOR_SLOT_COUNT);
+    last_pooled_present = presents;
+    last_pooled = PooledSet0Lookup(indices);
+    return last_pooled;
+  }
+
+  plume::RenderDescriptorSet* PooledSet0Lookup(const uint32_t* indices) {
+    pool_key.clear();
+    for (uint32_t b = 1; b < kTexture2DCount; ++b) {
+      if (Texture* t = draw_tex2d[b]) {
+        pool_key.push_back(reinterpret_cast<const void*>(uintptr_t(b)));
+        pool_key.push_back(t->view ? static_cast<const void*>(t->view.get()) : static_cast<const void*>(t->texture.get()));
+      }
+    }
+    const std::vector<Bound>& slots = bound[0];
+    for (uint32_t slot = 0; slot < DESCRIPTOR_SLOT_COUNT; ++slot) {
+      const uint32_t i1 = indices[DESCRIPTOR_KIND_TEXTURE1D * DESCRIPTOR_SLOT_COUNT + slot];
+      const uint32_t at = kTexture2DCount + i1;
+      if (i1 == 0 || at >= slots.size() || slots[at].texture == nullptr) continue;
+      pool_key.push_back(reinterpret_cast<const void*>(uintptr_t(at)));
+      pool_key.push_back(slots[at].view ? slots[at].view : slots[at].texture);
+    }
+    const uint64_t hash = XXH3_64bits(pool_key.data(), pool_key.size() * sizeof(const void*));
+    std::vector<PooledSet>& bucket = set_pool[hash];
+    for (PooledSet& entry : bucket) {
+      if (entry.key == pool_key) {
+        entry.used = presents;
+        return entry.set.get();
+      }
+    }
+    auto set = device->createDescriptorSet(plume::RenderDescriptorSetDesc(set0_ranges, 2));
+    if (!set) return sets[0].get();
+    for (uint32_t i = 0; i < kTexture2DCount; ++i) {
+      set->setTexture(i, defaults[0].get(), plume::RenderTextureLayout::SHADER_READ);
+    }
+    for (uint32_t i = 0; i < kTexture1DCount; ++i) {
+      set->setTexture(kTexture2DCount + i, defaults[3].get(), plume::RenderTextureLayout::SHADER_READ);
+    }
+    for (uint32_t b = 1; b < kTexture2DCount; ++b) {
+      if (Texture* t = draw_tex2d[b]) {
+        set->setTexture(b, t->texture.get(), plume::RenderTextureLayout::SHADER_READ, t->view.get());
+      }
+    }
+    for (uint32_t slot = 0; slot < DESCRIPTOR_SLOT_COUNT; ++slot) {
+      const uint32_t i1 = indices[DESCRIPTOR_KIND_TEXTURE1D * DESCRIPTOR_SLOT_COUNT + slot];
+      const uint32_t at = kTexture2DCount + i1;
+      if (i1 == 0 || at >= slots.size() || slots[at].texture == nullptr) continue;
+      set->setTexture(at, static_cast<plume::RenderTexture*>(const_cast<void*>(slots[at].texture)), slots[at].layout,
+                      static_cast<plume::RenderTextureView*>(const_cast<void*>(slots[at].view)));
+    }
+    plume::RenderDescriptorSet* made = set.get();
+    bucket.push_back({pool_key, std::move(set), presents});
+    ++set_pool_count;
+    ++set_pool_made;
+    return made;
+  }
+
+  // Sets no draw named for a while go, three frames after their last use.
+  void TrimSetPool() {
+    while (!set_pool_retired.empty() && set_pool_retired.front().first + 3 < presents) {
+      set_pool_retired.erase(set_pool_retired.begin());
+    }
+    if (set_pool_count < 4096) return;
+    for (auto it = set_pool.begin(); it != set_pool.end();) {
+      std::vector<PooledSet>& bucket = it->second;
+      for (size_t i = 0; i < bucket.size();) {
+        if (bucket[i].used + 600 < presents) {
+          set_pool_retired.emplace_back(presents, std::move(bucket[i].set));
+          bucket.erase(bucket.begin() + i);
+          --set_pool_count;
+        } else {
+          ++i;
+        }
+      }
+      it = bucket.empty() ? set_pool.erase(it) : std::next(it);
+    }
+  }
+
+  void MarkHeapUsed(uint32_t heap_index) {
+    if (heap_used.size() <= heap_index) heap_used.resize(heap_index + 1, 0);
+    heap_used[heap_index] = presents + 1;
+  }
+
+  void CopyOnWriteSet0() {
+    SpareSet* spare = nullptr;
+    for (SpareSet& candidate : set0_spares) {
+      if (candidate.retired < presents) {
+        spare = &candidate;
+        break;
+      }
+    }
+    if (spare == nullptr) {
+      if (set0_spares.size() >= 64) return;  // keep the old behavior past this
+      set0_spares.push_back({device->createDescriptorSet(plume::RenderDescriptorSetDesc(set0_ranges, 2)), 0});
+      spare = &set0_spares.back();
+      if (!spare->set) {
+        set0_spares.pop_back();
+        return;
+      }
+    }
+    plume::RenderDescriptorSet* fresh = spare->set.get();
+    for (uint32_t i = 0; i < kTexture2DCount; ++i) {
+      fresh->setTexture(i, defaults[0].get(), plume::RenderTextureLayout::SHADER_READ);
+    }
+    for (uint32_t i = 0; i < kTexture1DCount; ++i) {
+      fresh->setTexture(kTexture2DCount + i, defaults[3].get(), plume::RenderTextureLayout::SHADER_READ);
+    }
+    const std::vector<Bound>& slots = bound[0];
+    for (uint32_t i = 0; i < slots.size(); ++i) {
+      const Bound& b = slots[i];
+      if (b.texture == nullptr) continue;
+      fresh->setTexture(i, static_cast<plume::RenderTexture*>(const_cast<void*>(b.texture)), b.layout,
+                        static_cast<plume::RenderTextureView*>(const_cast<void*>(b.view)));
+    }
+    std::swap(sets[0], spare->set);
+    spare->retired = presents;
+    std::fill(heap_used.begin(), heap_used.end(), 0);
+    ++set0_copies;
+    Rec([this, set = sets[0].get()] { commands->setGraphicsDescriptorSet(set, 0); });
+  }
+#endif
 
   // The last fetch constant each slot resolved to, valid for one generation:
   // neighbouring draws mostly sample the same textures, and the key and map
@@ -2016,7 +2444,14 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
     uint32_t kind = UINT32_MAX;  // DESCRIPTOR_KIND_* of `index`, or none
     uint32_t index = 0;
     uint32_t sampler = 0;
+    uint32_t index_2d = 0;  // a 1D fetch's texture as 2D, see the draw path
     uint64_t generation = UINT64_MAX;
+    // Who held the 2D slots when remembered. A slot handed to another
+    // texture since makes this a miss. Forgetting every remembered fetch at
+    // each such handover instead (32 slots for ~190 textures a frame) made
+    // most fetches in a busy fight look their texture up again.
+    const void* owner = nullptr;
+    const void* owner_2d = nullptr;
   };
   std::array<FetchMemo, DESCRIPTOR_SLOT_COUNT> fetch_memo;
   uint64_t fetch_generation = 0;
@@ -2059,6 +2494,9 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
     if (slots.size() <= index) slots.resize(index + 1);
     Bound& b = slots[index];
     if (b.texture == texture && b.view == view && b.layout == layout) return;
+#if defined(__EMSCRIPTEN__)
+    if (index < heap_used.size() && heap_used[index] == presents + 1) CopyOnWriteSet0();
+#endif
     b = {texture, view, layout};
     sets[0]->setTexture(HeapBase(set) + index, texture, layout, view);
   }
@@ -2386,6 +2824,8 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
     };
     const plume::RenderDescriptorRange sampler_range(R::SAMPLER, 0, kSamplerCount);
     const plume::RenderDescriptorRange upload_range(R::BYTE_ADDRESS_BUFFER, 0, 1);
+    set0_ranges[0] = textures[0];
+    set0_ranges[1] = textures[1];
     plume::RenderDescriptorSetDesc set_descs[3] = {
         plume::RenderDescriptorSetDesc(textures, 2),
         plume::RenderDescriptorSetDesc(&sampler_range, 1),
@@ -2601,6 +3041,8 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
       shaders.emplace(key, nullptr);
       return nullptr;
     }
+    CompactWebSample2D(wgsl);
+    CompactWebSample1D(wgsl);
     auto shader = device->createShader(wgsl.data(), wgsl.size(), "main", plume::RenderShaderFormat::WGSL);
 #else
     const uint8_t* smol = spirv.data() + entry->second->spirvOffset;
@@ -2617,6 +3059,12 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
     const uint32_t key = uint32_t(fetch.clamp_x) | (uint32_t(fetch.clamp_y) << 3) |
                          (uint32_t(fetch.clamp_z) << 6) | (uint32_t(fetch.mag_filter) << 9) |
                          (uint32_t(fetch.min_filter) << 11) | (uint32_t(fetch.mip_filter) << 13);
+#if defined(__EMSCRIPTEN__)
+    // The browser shaders filter and address by hand (see CompactWebSample2D):
+    // the descriptor carries this key, not a heap index, so there is no cap
+    // on sampler states and no sampler binding to pick.
+    return key;
+#endif
     auto found = sampler_index.find(key);
     if (found != sampler_index.end()) return found->second;
     if (samplers.size() >= kSamplerCount) return 0;
@@ -2880,6 +3328,14 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
     return texture.index;
   }
 
+  // A remembered fetch still uses its slot: keep it from being reused by a
+  // later fetch of the same draw.
+  void TouchTexture2D(uint32_t slot) {
+    if (slot == 0 || slot >= kTexture2DCount) return;
+    texture_stamp[slot] = ++texture_bind;
+    if (texture_pin[slot] != ~uint32_t(0)) texture_pin[slot] = texture_draw;
+  }
+
   void AdvanceTextureDraw() {
     ++texture_draw;
     if (texture_draw == 0 || texture_draw == ~uint32_t(0)) texture_draw = 1;
@@ -2889,6 +3345,13 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
   // pinned by this draw, or held for the whole frame, is not reused.
   uint32_t BindTexture2D(Texture& texture) {
     if (!texture.texture) return 0;
+#if defined(__EMSCRIPTEN__)
+    if (web_binding != 0) {
+      if (web_binding >= kTexture2DCount) return 0;
+      draw_tex2d[web_binding] = &texture;
+      return web_binding;
+    }
+#endif
     if (texture.index != 0 && texture.index < kTexture2DCount && texture_slot[texture.index] == &texture) {
       texture_stamp[texture.index] = ++texture_bind;
       if (texture_pin[texture.index] != ~uint32_t(0)) texture_pin[texture.index] = texture_draw;
@@ -2913,6 +3376,7 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
       }
     }
     if (slot == 0) return 0;
+    // Remembered fetches that still name this slot see the new owner and miss.
     if (Texture* owner = texture_slot[slot]) owner->index = 0;
     texture.index = slot;
     texture_slot[slot] = &texture;
@@ -3602,6 +4066,7 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
   // which holds until the next BeginFrame.
   struct DrawOp {
     Target* target = nullptr;
+    plume::RenderDescriptorSet* set0 = nullptr;  // the draw's own textures (web), bound last
     uint64_t target_id = 0;
     uint32_t cpu = 0;  // index into frame_vs and frame_shared
     plume::RenderPipeline* pipeline = nullptr;
@@ -3700,6 +4165,7 @@ fn PSMain(in: VsOut) -> @location(0) vec4f {
 
   // ExecuteDraw's command list calls, with the target size at queue time.
   void RecordDraw(const DrawOp& op, uint32_t target_width, uint32_t target_height) {
+    if (op.set0) commands->setGraphicsDescriptorSet(op.set0, 0);
     if (bound_pipeline != op.pipeline) {
       commands->setPipeline(op.pipeline);
       bound_pipeline = op.pipeline;
@@ -4199,6 +4665,15 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     s.Skip("native_skip_shaders");
     return;
   }
+#if defined(__EMSCRIPTEN__)
+  {
+    std::lock_guard<std::mutex> lock(g_web_skip_lock);
+    if (ShaderListed(g_web_skip, vs_key, ps_key)) {
+      s.Skip("web_skip");
+      return;
+    }
+  }
+#endif
   plume::RenderShader* vs = s.Shader(vs_key);
   plume::RenderShader* ps = ps_object ? s.Shader(ps_key) : nullptr;
   if (!vs || (ps_object && !ps)) {
@@ -4822,6 +5297,9 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
   alignas(16) uint8_t shared_cpu[gfx::kSharedConstantsBytes] = {};
   auto* indices = reinterpret_cast<uint32_t*>(shared_cpu);
   bool uploaded = false;
+#if defined(__EMSCRIPTEN__)
+  s.draw_tex2d.fill(nullptr);
+#endif
   for (uint32_t slot = 0; slot < DESCRIPTOR_SLOT_COUNT; ++slot) {
     uint32_t words[6];
     for (uint32_t w = 0; w < 6; ++w) words[w] = Be32(base, device + kDeviceFetch + 24 * slot + 4 * w);
@@ -4829,21 +5307,77 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     std::memcpy(&fetch, words, sizeof(words));
     if (uint32_t(fetch.type) != 2) continue;
     State::FetchMemo& memo = s.fetch_memo[slot];
+#if defined(__EMSCRIPTEN__)
+    // The draw's own textures are in its own set (State::PooledSet0): a
+    // remembered fetch names its texture, not a shared slot.
+    const auto slot_owner = [&](uint32_t index) -> const void* {
+      return index != 0 && index < kTexture2DCount ? s.draw_tex2d[index] : nullptr;
+    };
     if (memo.generation == s.fetch_generation && std::memcmp(memo.words, words, sizeof(words)) == 0) {
       indices[DESCRIPTOR_KIND_SAMPLER * DESCRIPTOR_SLOT_COUNT + slot] = memo.sampler;
       if (memo.kind != UINT32_MAX) indices[memo.kind * DESCRIPTOR_SLOT_COUNT + slot] = memo.index;
+      if (memo.index_2d != 0) indices[DESCRIPTOR_KIND_TEXTURE2D * DESCRIPTOR_SLOT_COUNT + slot] = memo.index_2d;
+      if (memo.kind == DESCRIPTOR_KIND_TEXTURE2D && memo.index != 0 && memo.index < kTexture2DCount) {
+        s.draw_tex2d[memo.index] = static_cast<State::Texture*>(const_cast<void*>(memo.owner));
+      }
+      if (memo.index_2d != 0 && memo.index_2d < kTexture2DCount) {
+        s.draw_tex2d[memo.index_2d] = static_cast<State::Texture*>(const_cast<void*>(memo.owner_2d));
+      }
       ++s.fetch_memo_hits;
       continue;
     }
+#else
+    const auto slot_owner = [&](uint32_t index) -> const void* {
+      return index != 0 && index < kTexture2DCount ? s.texture_slot[index] : nullptr;
+    };
+    if (memo.generation == s.fetch_generation && std::memcmp(memo.words, words, sizeof(words)) == 0 &&
+        (memo.kind != DESCRIPTOR_KIND_TEXTURE2D || slot_owner(memo.index) == memo.owner) &&
+        slot_owner(memo.index_2d) == memo.owner_2d) {
+      indices[DESCRIPTOR_KIND_SAMPLER * DESCRIPTOR_SLOT_COUNT + slot] = memo.sampler;
+      if (memo.kind != UINT32_MAX) indices[memo.kind * DESCRIPTOR_SLOT_COUNT + slot] = memo.index;
+      if (memo.index_2d != 0) indices[DESCRIPTOR_KIND_TEXTURE2D * DESCRIPTOR_SLOT_COUNT + slot] = memo.index_2d;
+      if (memo.kind == DESCRIPTOR_KIND_TEXTURE2D) s.TouchTexture2D(memo.index);
+      s.TouchTexture2D(memo.index_2d);
+      ++s.fetch_memo_hits;
+      continue;
+    }
+#endif
     ++s.fetch_memo_misses;
     {
     }
     const uint32_t sampler = s.SamplerFor(fetch);
     indices[DESCRIPTOR_KIND_SAMPLER * DESCRIPTOR_SLOT_COUNT + slot] = sampler;
     uint32_t kind = UINT32_MAX;
+    uint32_t index_2d = 0;
     if (uint32_t(fetch.dimension) == 0) {
       kind = DESCRIPTOR_KIND_TEXTURE1D;
       indices[kind * DESCRIPTOR_SLOT_COUNT + slot] = s.Texture1DFor(words, fetch, base, uploaded);
+#if defined(__EMSCRIPTEN__)
+      // Shaders that fetch a 1D-tagged texture with a 2D fetch (the palette
+      // the gibs and dropped limbs are colored from) read the 2D table. With
+      // only the 1D heap filled they got the white default: white pieces.
+      // Bind the same texels there as a one-row 2D texture.
+      const uint32_t width = fetch.size_1d.width + 1;
+      if (width <= 8192) {
+        xenos::xe_gpu_texture_fetch_t as_2d = fetch;
+        as_2d.dimension = xenos::DataDimension(1);
+        as_2d.size_2d.width = width - 1;
+        as_2d.size_2d.height = 0;
+        as_2d.size_2d.stack_depth = 0;
+        uint32_t words_2d[6];
+        std::memcpy(words_2d, &as_2d, sizeof(words_2d));
+        s.web_binding = slot + 1;
+        index_2d = s.Texture2DFor(words_2d, as_2d, base, uploaded);
+        s.web_binding = 0;
+        indices[DESCRIPTOR_KIND_TEXTURE2D * DESCRIPTOR_SLOT_COUNT + slot] = index_2d;
+        static bool logged = false;
+        if (!logged) {
+          logged = true;
+          REXLOG_INFO("native: 1D fetch also bound as 2D ({} texels, format {})", width,
+                      uint32_t(fetch.format));
+        }
+      }
+#endif
     } else if (uint32_t(fetch.dimension) == 3) {
       kind = DESCRIPTOR_KIND_TEXTURECUBE;
       indices[kind * DESCRIPTOR_SLOT_COUNT + slot] = s.TextureCubeFor(words, fetch, base, uploaded);
@@ -4852,7 +5386,13 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     } else if (uint32_t(fetch.dimension) == 1) {
       const auto t0 = s.timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       kind = DESCRIPTOR_KIND_TEXTURE2D;
+#if defined(__EMSCRIPTEN__)
+      s.web_binding = slot + 1;
+#endif
       indices[kind * DESCRIPTOR_SLOT_COUNT + slot] = s.Texture2DFor(words, fetch, base, uploaded);
+#if defined(__EMSCRIPTEN__)
+      s.web_binding = 0;
+#endif
       if (s.timing) {
         s.ms_texture += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       }
@@ -4861,8 +5401,14 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
     memo.kind = kind;
     memo.index = kind != UINT32_MAX ? indices[kind * DESCRIPTOR_SLOT_COUNT + slot] : 0;
     memo.sampler = sampler;
+    memo.index_2d = index_2d;
     memo.generation = s.fetch_generation;
+    memo.owner = kind == DESCRIPTOR_KIND_TEXTURE2D ? slot_owner(memo.index) : nullptr;
+    memo.owner_2d = slot_owner(index_2d);
   }
+#if defined(__EMSCRIPTEN__)
+  plume::RenderDescriptorSet* const draw_set0 = s.PooledSet0(indices);
+#endif
   s.Lap(11);
   const uint32_t bools0 = Be32(base, device + kDeviceBools);
   const uint32_t bools4 = Be32(base, device + kDeviceBools + 16);
@@ -5043,10 +5589,18 @@ void Renderer::Draw(const GuestDraw& draw, const uint8_t* base) {
       op.key_strict = interp::MixFloats(op.key_no_textures, s.VsCpu(op) + 12 * 4, 12);
     }
   }
+#if defined(__EMSCRIPTEN__)
+  // Bound in RecordDraw, after ExecuteDraw's target switch rebinds the shared
+  // sets (sets[0] too): bound earlier, a draw on a new target read the wrong set.
+  op.set0 = draw_set0;
+#endif
   s.ExecuteDraw(op);
   s.AdvanceTextureDraw();
   s.Record(op);
   s.Lap(5);
+#if defined(__EMSCRIPTEN__)
+  g_web_base = base;
+#endif
   if (s.Dumping()) {
     std::string line = fmt::format("draw {} indexed={} prim={} start={} count={} base={} first={} verts={} "
                                    "vs={:016X} ps={:016X} depth={:08X} blend={:08X} mask={:X} vp={} cull={:08X} "
@@ -5638,6 +6192,10 @@ void Renderer::Present(uint32_t frontbuffer, const uint8_t* base) {
         s.debug_readback->unmap();
       }
     }
+#if defined(__EMSCRIPTEN__)
+    g_web_dump = s.dump;
+    g_web_dump += fmt::format("present frontbuffer={:08X} target={}x{}\n", frontbuffer, s.width, s.height);
+#endif
     if (FILE* f = std::fopen(path.c_str(), "w")) {
       std::fputs(s.dump.c_str(), f);
       std::fprintf(f, "present frontbuffer=%08X target=%ux%u\n", frontbuffer, s.width, s.height);
@@ -5654,6 +6212,9 @@ void Renderer::Present(uint32_t frontbuffer, const uint8_t* base) {
     REXLOG_INFO("native: wrote {}", path);
   }
   ++s.presents;
+#if defined(__EMSCRIPTEN__)
+  s.TrimSetPool();
+#endif
   g_watch_frame.store(uint32_t(s.presents), std::memory_order_relaxed);
   ++s.fetch_generation;
 #if defined(__EMSCRIPTEN__)
@@ -5687,6 +6248,9 @@ void Renderer::Present(uint32_t frontbuffer, const uint8_t* base) {
 #if defined(__ANDROID__)
   // The dump key asks for a run of frames: a flicker shows in only some.
   if (g_dump_requests.exchange(0, std::memory_order_relaxed) != 0) s.dump_burst = 5;
+#endif
+#if defined(__EMSCRIPTEN__)
+  if (g_dump_requests.exchange(0, std::memory_order_relaxed) != 0) s.key_dump = s.presents + 1;
 #endif
   if (s.dump_burst > 0 && s.key_dump <= s.presents) {
     s.key_dump = s.presents + 1;
@@ -5726,6 +6290,13 @@ void Renderer::SetGammaRamp(const uint32_t table[256]) {
   s.has_gamma_ramp = false;
   for (const uint32_t entry : s.gamma_ramp) s.has_gamma_ramp |= entry != 0;
 }
+
+#if defined(__EMSCRIPTEN__)
+bool Renderer::DeviceLost() const { return state_->device && state_->device->isLost(); }
+#else
+// Native Plume has no lost flag; the native ports reopen nothing.
+bool Renderer::DeviceLost() const { return false; }
+#endif
 
 std::string Renderer::TakeStats() {
   State& s = *state_;
@@ -5812,6 +6383,13 @@ std::string Renderer::TakeStats() {
   }
   s.stream_endians = {};
   if (s.outline_dump) out += fmt::format(" outline_dump={}", s.outline_dump);
+#if defined(__EMSCRIPTEN__)
+  out += fmt::format(" set0_copies={}", s.set0_copies);
+#if defined(__EMSCRIPTEN__)
+  out += fmt::format(" pool={}/{}", s.set_pool_count, s.set_pool_made);
+#endif
+  s.set0_copies = 0;
+#endif
   for (const auto& [reason, count] : s.skipped) out += fmt::format(" | {}: {}", reason, count);
   if (!s.last_bounds.empty()) out += " | last bounds: " + s.last_bounds;
   std::vector<std::pair<uint64_t, std::string>> top;
@@ -5835,5 +6413,28 @@ std::string Renderer::TakeStats() {
 // GameActivity's volume-down key: dump the next frames.
 extern "C" JNIEXPORT void JNICALL Java_com_lahaine_brokenbond_GameActivity_nativeRequestDump(JNIEnv*, jclass) {
   broken_bond::render::g_dump_requests.store(1, std::memory_order_relaxed);
+}
+#endif
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+extern "C" {
+// Dumps the next presented frame's draws; poll broken_bond_web_dump_size.
+EMSCRIPTEN_KEEPALIVE void broken_bond_web_request_dump() {
+  broken_bond::render::g_web_dump.clear();
+  broken_bond::render::g_dump_requests.store(1, std::memory_order_relaxed);
+}
+EMSCRIPTEN_KEEPALIVE const char* broken_bond_web_dump_text() { return broken_bond::render::g_web_dump.c_str(); }
+// Host pointer to guest physical memory at `physical` (0 before the first draw).
+EMSCRIPTEN_KEEPALIVE const uint8_t* broken_bond_web_guest(uint32_t physical) {
+  const uint8_t* base = broken_bond::render::g_web_base;
+  return base ? broken_bond::render::At(base, broken_bond::render::PhysicalView(physical)) : nullptr;
+}
+EMSCRIPTEN_KEEPALIVE uint32_t broken_bond_web_dump_size() { return uint32_t(broken_bond::render::g_web_dump.size()); }
+// Comma-separated shader key prefixes whose draws are skipped ("" for none).
+EMSCRIPTEN_KEEPALIVE void broken_bond_web_skip_shaders(const char* list) {
+  std::lock_guard<std::mutex> lock(broken_bond::render::g_web_skip_lock);
+  broken_bond::render::g_web_skip = list ? list : "";
+}
 }
 #endif

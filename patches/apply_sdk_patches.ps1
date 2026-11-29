@@ -16,7 +16,12 @@ $patches = @(
     @{ File = "android-platform.patch"; Optional = $false },
     # Browser platform layer, made on top of the Android one. Every change is
     # behind __EMSCRIPTEN__ / REX_PLATFORM_EMSCRIPTEN.
-    @{ File = "web-platform.patch"; Optional = $false }
+    @{ File = "web-platform.patch"; Optional = $false },
+    # From the Shank 2 browser port: XMA decoded on the worker, not under the
+    # title's sound lock; a stuck decode loop stopped; precise Sleep and
+    # WaitMultiple woken by signals instead of a 1 ms poll; long critical
+    # section waits name their owner. Behind __EMSCRIPTEN__.
+    @{ File = "web-xma-and-waits.patch"; Optional = $false }
 )
 
 if (-not (Test-Path $sdkPath)) {

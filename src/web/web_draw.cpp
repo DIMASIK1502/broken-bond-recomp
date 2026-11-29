@@ -5,9 +5,12 @@
 #include "render/renderer.h"
 #include "web/web_picture.h"
 
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <string>
+
+#include <emscripten.h>
 
 #include <rex/hook.h>
 
@@ -21,6 +24,10 @@ void CensusReturn(int, const PPCContext&) {}
 namespace broken_bond::web {
 
 std::unique_ptr<broken_bond::render::Renderer> g_renderer;
+// Bumped by the page each time plume_webgpu_device.js puts a new device in
+// place of a lost one. The device's own lost flag is set from a script the
+// renderer's thread could not run, so it never said lost.
+std::atomic<uint32_t> g_device_generation{1};
 
 broken_bond::render::Renderer* Renderer() { return g_renderer.get(); }
 
@@ -41,11 +48,28 @@ bool OpenRenderer() {
 
 bool PresentRenderer(uint32_t frontbuffer, const uint8_t* base) {
   if (!g_renderer) return false;
+  static uint32_t opened_on = 0;
+  const uint32_t device_now = g_device_generation.load(std::memory_order_acquire);
+  if (opened_on == 0) opened_on = device_now;
+  if (g_renderer->DeviceLost() || device_now != opened_on) {
+    opened_on = device_now;
+    // The page already has a new device (plume_webgpu_device.js). Drawing on
+    // with the old one left the screen black while the game and its sound
+    // went on. The old renderer is let go, not destroyed: everything it holds
+    // belongs to the dead device. A new one starts over on the new device.
+    std::cout << "broken_bond web: the GPU device was lost; opening the renderer again" << std::endl;
+    (void)g_renderer.release();
+    if (!OpenRenderer()) return false;
+  }
   g_renderer->Present(frontbuffer, base);
   return true;
 }
 
 }  // namespace broken_bond::web
+
+extern "C" EMSCRIPTEN_KEEPALIVE void broken_bond_web_device_replaced() {
+  broken_bond::web::g_device_generation.fetch_add(1, std::memory_order_release);
+}
 
 extern "C" void __imp__sub_821AE5D0(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void __imp__sub_821AE9C0(PPCContext& __restrict ctx, uint8_t* base);

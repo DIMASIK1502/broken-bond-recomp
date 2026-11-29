@@ -58,6 +58,8 @@ class Renderer {
 
   // Counts since the last call, for the 5 s log.
   std::string TakeStats();
+  // The GPU device is gone (driver reset, the browser's GPU process restarting).
+  bool DeviceLost() const;
 
   const std::string& device_name() const;
 
