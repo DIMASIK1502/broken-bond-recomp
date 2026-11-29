@@ -19,11 +19,12 @@ your own extracted Xbox 360 files. Game assets are **not** included.
 | Windows x64 | Xenos (ReXGlue GPU emulation, D3D12 or Vulkan) | Playable: menus, story, fights |
 | Windows x64 | Native Vulkan (this repo) | Playable: menus, story, fights, cutscenes |
 | Android arm64 (Snapdragon) | Native Vulkan, Turnip driver | Fights run at 40-57 FPS on a Snapdragon 778G; known artifacts below |
-| Browser (WebAssembly 64, WebGPU) | Native renderer over WebGPU | Boots, menus and story in a local Chromium build; work in progress |
+| Browser (WebAssembly 64, WebGPU) | Native renderer over WebGPU | Title, menus, story and VS fights in Chrome; first visits wait for pipelines to compile |
 
 - Keyboard & mouse via ReXGlue `mnk_mode`; gamepads through SDL.
-- Saves go to `%USERPROFILE%\Documents\broken_bond\` on Windows and to the
-  app's own folder on Android.
+- Saves go to `%USERPROFILE%\Documents\broken_bond\` on Windows, to the
+  app's own folder on Android and to the browser's private storage (OPFS) on
+  the web.
 - Japanese cutscene voices need the bundled XMA **split-frame hold** SDK patch
   (`rexglue-sdk-v0.10.0.patch`; stock `v0.10.0` hangs at the Hokage coffins).
   The same patch moves a read offset that ends past an XMA buffer on to the
@@ -70,7 +71,10 @@ What that gives:
   (`--native_interpolate`, experimental).
 - **One renderer for every platform.** The same code draws on Windows, on
   Android (Turnip or the stock driver, two descriptor sets so Adreno 6xx fits)
-  and in the browser (WebGPU through plume-web, a fixed texture heap and WGSL).
+  and in the browser (WebGPU through plume-web and WGSL: a pooled texture set
+  per draw, hardware texture sampling patched into the cached shaders at load,
+  and a renderer that reopens itself when the browser replaces a lost GPU
+  device).
 - **Debugging built in:** `F9` (or volume-down on Android) writes the next
   frame's draw list and picture to `logs/`; draws can be tinted or skipped by
   shader or vertex count.
@@ -142,8 +146,9 @@ settings.
 
 This clones the ReXGlue SDK (pinned to `v0.10.0`) into `thirdparty/rexglue-sdk`
 and applies `patches/sdk/` in order: guest present / draw counters and the
-boot-movie hook, the XMA fixes, the Android platform layer and the browser
-platform layer (each behind its platform's defines). It also clones Plume,
+boot-movie hook, the XMA fixes, the Android platform layer, the browser
+platform layer and the browser's XMA and wait changes (each behind its
+platform's defines, so PC and Android keep stock `v0.10.0` behaviour there). It also clones Plume,
 XenosRecomp, libadrenotools (Android) and plume-web (browser). Safe to re-run.
 
 ### 2. Provide the game files
@@ -204,12 +209,31 @@ phone options listed above. Logs and frame dumps go to
 emsdk_env
 cmake --preset web-wasm64-release
 cmake --build out\build\web-wasm64-release
-python tools\web\serve.py out\build\web-wasm64-release\web
+python tools\web\serve.py out\build\web-wasm64-release\web --game game
 ```
 
-Open the printed `127.0.0.1` address in a Chromium-based browser with WebGPU.
-The page asks for the game folder once and keeps it in the browser's private
-storage (OPFS); nothing is uploaded anywhere. Design:
+Open `http://127.0.0.1:8080/?host_game` in a Chromium-based browser with
+WebGPU. With `--game` the server also offers the extracted `game\` folder on
+the same loopback address, and `?host_game` copies it into the browser's
+private storage (OPFS) once, which takes about a minute; later visits just open
+`http://127.0.0.1:8080/`. Without `--game` the page asks for the folder with a
+picker instead. Nothing is uploaded anywhere.
+
+- The page renders at most 2560×1440 and turns on `native_flat_maps` and
+  `native_trim_constants`.
+- The first visit builds pipelines while the game runs; draws whose pipeline
+  is not ready yet are skipped (the `#fps` overlay shows the queue). The page
+  remembers what it built and builds it early on the next visit.
+- To play from another PC on the same network:
+  `serve.py <build dir> --bind <this PC's LAN address> --lan --token <secret>`,
+  then open `http://<address>:8080/<secret>/` there. The game folder is never
+  served this way; the other PC picks its own copy.
+- Debugging from the browser console, as `Module._<name>`:
+  `broken_bond_web_request_dump` records the next frame's draw list
+  (`broken_bond_web_dump_size` / `broken_bond_web_dump_text` read it back),
+  and `broken_bond_web_skip_shaders` hides draws by shader key prefix.
+
+Design:
 [`docs/superpowers/specs/2026-10-31-browser-port-design.md`](docs/superpowers/specs/2026-10-31-browser-port-design.md).
 
 ## Project layout
